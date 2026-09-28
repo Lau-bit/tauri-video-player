@@ -182,6 +182,7 @@ function indexInFolder(files, filePath) {
 
 async function loadFile(filePath, forcePlay = false, fromNavigation = false) {
   if (!filePath) return;
+  window.videoAPI.markWindowOccupied().catch(() => {});
   const sequence = ++loadSequence;
   // Every `await` below is a chance for a newer load to start and finish first. Without
   // this check the slower-resolving EARLIER request wins the race and assigns video.src
@@ -1145,7 +1146,16 @@ async function startTranscode() {
     transcodePct.textContent = pct + '%';
   });
 
+  const startedAt = loadSequence;
   const result = await window.videoAPI.transcodeFile(state.filePath);
+
+  // Another file was opened while ffmpeg ran. The transcode runs off the main thread, so
+  // it can finish in the gap before that load's cancel lands — and would then play the
+  // previous file's conversion over the new one.
+  if (startedAt !== loadSequence) {
+    if (result?.success && result.outputPath) window.videoAPI.cleanupTemp(result.outputPath);
+    return;
+  }
 
   if (state.transcodeCancel) { state.transcodeCancel(); state.transcodeCancel = null; }
   document.body.classList.remove('transcoding');
@@ -1770,15 +1780,13 @@ window.videoAPI.onTauriDragDrop((payload) => {
 // ==============================
 // CLI / File Association / Second-launch handover
 // ==============================
-// Opening a video while the player is already running used to start a whole second copy
-// of the app: there was no single-instance plugin, and this listener's `video-open-file`
-// event had no emitter anywhere in the backend. With the app registered as the Windows
-// default player, every double-clicked file spawned another window and another decoder.
+// A second launch hands its file to this process and exits, and the backend opens it in
+// a new window — or in a window that is still empty — never over a video already
+// playing. Every window runs this same page.
 //
-// Now the second launch hands its path to this instance and exits. The order matters:
-// register the listener, and only then tell the backend we are ready, so a handover
-// arriving mid-startup is parked rather than emitted into nothing. `frontendReady`
-// returns whatever was parked, or this process's own command-line file.
+// The order matters: register the listener, and only then tell the backend we are ready,
+// so a file handed to this window mid-startup is parked rather than emitted into nothing.
+// `frontendReady` returns whatever was parked, or this process's own command-line file.
 (async () => {
   await window.videoAPI.onOpenFile((filePath) => {
     if (filePath) loadFile(filePath, true);

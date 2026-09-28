@@ -1,18 +1,18 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder};
 
 #[cfg(test)]
 mod tests;
@@ -21,6 +21,11 @@ const VIDEO_EXTS: &[&str] = &[
     "mp4", "webm", "mov", "mkv", "avi", "flv", "m4v", "wmv", "ts", "mpg", "mpeg", "3gp",
 ];
 const FOLDER_CACHE_TTL: Duration = Duration::from_secs(60);
+/// A shell-driven double-click (`cmd /C start` from another app) arrives as two launches
+/// ~40 ms apart. Windows' own double-click threshold is 500 ms; the rest is margin for the
+/// shell's per-process spawn latency. Without this, one double-click opened two windows.
+const EXTERNAL_OPEN_DEDUPE_WINDOW: Duration = Duration::from_millis(750);
+const MINIMIZE_POLL_INTERVAL: Duration = Duration::from_millis(400);
 
 #[derive(Clone)]
 struct FolderCacheEntry {
@@ -37,22 +42,54 @@ struct Settings {
     autoplay_switched: Option<bool>,
 }
 
+/// Everything below that is per-window is keyed by window label. Every player window runs
+/// in this one process, so anything held app-wide is shared by all of them: one transcode
+/// slot meant starting a transcode in one window killed another's, and closing any window
+/// deleted every window's temp files.
 #[derive(Default)]
 struct AppState {
     folder_cache: Mutex<HashMap<PathBuf, FolderCacheEntry>>,
-    ffmpeg: Mutex<Option<Child>>,
-    temp_files: Mutex<HashSet<PathBuf>>,
-    /// A file handed over by a second launch that the page has not taken yet. Holds only
-    /// the most recent one — a burst of Explorer double-clicks means "open the last".
-    pending_file: Mutex<Option<String>>,
-    /// Set once the page has registered its `video-open-file` listener. Until then a
-    /// handover can only be parked in `pending_file`; emitting would go nowhere.
-    frontend_ready: AtomicBool,
-    /// Last maximized state broadcast to the page, so a drag-resize does not emit on
+    /// The running ffmpeg transcode of each window.
+    transcodes: Mutex<HashMap<String, TranscodeJob>>,
+    transcode_counter: AtomicU64,
+    /// Transcoded temp files of each window, deleted when that window goes away.
+    temp_files: Mutex<HashMap<String, HashSet<PathBuf>>>,
+    /// Which windows can take an external open, and what each is waiting to open.
+    windows: Mutex<WindowBook>,
+    /// External opens (second launches) not yet turned into a window.
+    open_requests: Mutex<VecDeque<Option<String>>>,
+    /// Set at the end of `setup`. Until then the main window's own webview may still be
+    /// under construction, and a build now would nest inside it (see `request_open`).
+    ready_for_windows: AtomicBool,
+    /// Held while the drain builds windows, so a drain dispatched from inside a build's
+    /// nested message pump bounces instead of starting a second build inside the first.
+    building_window: AtomicBool,
+    window_counter: AtomicUsize,
+    /// The last external open and when, to collapse a double launch of one file.
+    last_external_open: Mutex<Option<(String, Instant)>>,
+    /// Last maximized state broadcast to each window, so a drag-resize does not emit on
     /// every frame.
-    last_maximized: AtomicBool,
-    /// Same, for minimized state — Resized fires repeatedly around a minimize.
-    last_minimized: AtomicBool,
+    last_maximized: Mutex<HashMap<String, bool>>,
+}
+
+struct TranscodeJob {
+    /// Tells a transcode whether the job in its window's slot is still its own, or was
+    /// cancelled and possibly replaced by a newer one.
+    id: u64,
+    child: Child,
+}
+
+#[derive(Default)]
+struct WindowBook {
+    /// A file a window should open that its page has not taken yet.
+    pending: HashMap<String, String>,
+    /// Windows whose page has registered its `video-open-file` listener. Before that a
+    /// file can only be parked in `pending`; emitting would go nowhere.
+    ready: HashSet<String>,
+    /// Windows that have, or are about to get, a video. An external open never lands in
+    /// one of these — replacing what a window shows is what it used to do, and what
+    /// opening a second file must not do.
+    occupied: HashSet<String>,
 }
 
 #[derive(Serialize)]
@@ -337,12 +374,16 @@ fn no_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn no_window(_cmd: &mut Command) {}
 
-fn kill_running_transcode(state: &AppState) {
-    if let Ok(mut guard) = state.ffmpeg.lock() {
-        if let Some(child) = guard.as_mut() {
-            let _ = child.kill();
-        }
-        *guard = None;
+/// Stops `label`'s transcode, if it has one. Kills and reaps under the lock: the
+/// transcode notices its job is gone only once ffmpeg has really exited and let go of the
+/// half-written output, so it can delete it — TerminateProcess returns before that.
+fn kill_transcode(state: &AppState, label: &str) {
+    let Ok(mut jobs) = state.transcodes.lock() else {
+        return;
+    };
+    if let Some(mut job) = jobs.remove(label) {
+        let _ = job.child.kill();
+        let _ = job.child.wait();
     }
 }
 
@@ -511,52 +552,308 @@ fn get_subtitles(file_path: String) -> Vec<SubtitleTrack> {
     find_sidecar_subtitles(Path::new(&file_path))
 }
 
-/// Hand a parked file to the page, if there is one and the page is listening.
+/// Queue an external open (a second launch, with or without a file) and schedule the drain
+/// that places it. Building a window from here is the bug this exists to prevent.
 ///
-/// Called from a background thread after a second launch, and again from `frontend_ready`
-/// once the page can actually receive it. Taking the value is what makes it idempotent:
-/// whichever path gets there first wins and the other finds the slot empty.
-fn deliver_pending_file(app: &AppHandle) {
+/// The single-instance callback runs inside the plugin's WM_COPYDATA window procedure — on
+/// the main thread, while the launching process sits blocked in a cross-process
+/// SendMessageW — and `run_on_main_thread` runs its closure *inline* when the caller
+/// already is the main thread. Building a webview there starts wry's nested message pump
+/// inside whichever pump is already running (the main window's own creation during
+/// startup, or the previous build), and the nested CreateCoreWebView2Controller never
+/// completes: the app hangs for good (AppHangB1). Explorer opening several selected files
+/// at once is exactly that burst. See memory note `tauri-single-instance-window-hang`.
+fn request_open(app: &AppHandle, file: Option<String>) {
     let state = app.state::<AppState>();
-    if !state.frontend_ready.load(Ordering::SeqCst) {
+
+    if let Some(path) = file.as_deref() {
+        let Ok(mut last) = state.last_external_open.lock() else {
+            return;
+        };
+        let repeat = last.as_ref().is_some_and(|(previous, at)| {
+            previous == path && at.elapsed() < EXTERNAL_OPEN_DEDUPE_WINDOW
+        });
+        if repeat {
+            return;
+        }
+        *last = Some((path.to_string(), Instant::now()));
+    }
+
+    match state.open_requests.lock() {
+        Ok(mut requests) => requests.push_back(file),
+        Err(_) => return,
+    }
+
+    // Hop off this thread before reaching for the main one: from the window procedure
+    // `run_on_main_thread` would run inline, and the launcher must be released promptly.
+    let handle = app.clone();
+    thread::spawn(move || {
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || drain_open_requests(&app));
+    });
+}
+
+/// Turn queued opens into windows on the main thread, strictly one build at a time.
+/// Re-entrancy is the normal case: while a build is in flight its nested message pump
+/// dispatches the drain posted for the next request, which has to bounce off the guard.
+/// The loop picks that request up once the outer build has returned.
+fn drain_open_requests(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if !state.ready_for_windows.load(Ordering::SeqCst) {
         return;
     }
-    let pending = state
-        .pending_file
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(path) = pending {
-        let _ = app.emit("video-open-file", path);
+
+    loop {
+        if state.building_window.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        while let Some(file) = state
+            .open_requests
+            .lock()
+            .ok()
+            .and_then(|mut requests| requests.pop_front())
+        {
+            open_in_player_window(app, file);
+        }
+        state.building_window.store(false, Ordering::SeqCst);
+
+        // A request queued between the last pop and releasing the guard was bounced by a
+        // drain that still saw the guard set, and nothing else would come back for it.
+        let drained = state
+            .open_requests
+            .lock()
+            .map(|requests| requests.is_empty())
+            .unwrap_or(true);
+        if drained {
+            return;
+        }
     }
 }
 
-/// Bring the existing window forward for a handover. Deliberately does NOT build
-/// anything: creating a webview window inside the single-instance callback deadlocks the
-/// app (see the comment on the plugin registration in `run`).
-fn surface_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+/// An external open goes to a window that is still empty (the app was started without a
+/// file) if there is one, otherwise to a new window. Never to a window that already has a
+/// video.
+fn open_in_player_window(app: &AppHandle, file: Option<String>) {
+    if let Some(label) = claim_empty_window(app, file.as_deref()) {
+        surface_window(app, &label);
+        return;
+    }
+    let _ = create_player_window(app, file);
+}
+
+fn claim_empty_window(app: &AppHandle, file: Option<&str>) -> Option<String> {
+    let mut labels: Vec<String> = app.webview_windows().into_keys().collect();
+    labels.sort();
+
+    let state = app.state::<AppState>();
+    let (label, emit_now) = {
+        let mut book = state.windows.lock().ok()?;
+        let label = labels
+            .into_iter()
+            .find(|label| !book.occupied.contains(label))?;
+        let Some(path) = file else {
+            return Some(label);
+        };
+        book.occupied.insert(label.clone());
+        if book.ready.contains(&label) {
+            (label, Some(path.to_string()))
+        } else {
+            book.pending.insert(label.clone(), path.to_string());
+            (label, None)
+        }
+    };
+    if let Some(path) = emit_now {
+        let _ = app.emit_to(label.as_str(), "video-open-file", path);
+    }
+    Some(label)
+}
+
+fn surface_window(app: &AppHandle, label: &str) {
+    if let Some(window) = app.get_webview_window(label) {
         let _ = window.unminimize();
         let _ = window.show();
-        let _ = window.set_focus();
+        bring_to_front(&window);
     }
+}
+
+/// Raise a window with a plain SetForegroundWindow — deliberately not tao's `set_focus`.
+/// When Windows refuses the request, `set_focus` falls back to synthesizing a real Alt
+/// keystroke, which lands in whatever app the user is actually typing in. Refused here
+/// just means the taskbar button flashes. `let_running_instance_take_foreground` is what
+/// makes the request succeed for a file opened from Explorer.
+#[cfg(windows)]
+fn bring_to_front(window: &WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe { SetForegroundWindow(hwnd.0 as isize) };
+    }
+}
+
+#[cfg(not(windows))]
+fn bring_to_front(window: &WebviewWindow) {
+    let _ = window.set_focus();
+}
+
+/// A second launch is the process allowed to take the foreground — Explorer started it
+/// from the user's double-click — but all it does is hand its file over and exit. The
+/// window then appears in the running instance, which Windows refuses to raise. So pass
+/// the right on before the handover. The single-instance plugin finds the running
+/// instance by this same hidden window; in the first instance there is none, and this is
+/// a no-op.
+#[cfg(windows)]
+fn let_running_instance_take_foreground(identifier: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
+        fn AllowSetForegroundWindow(process_id: u32) -> i32;
+    }
+    let wide = |text: String| {
+        text.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let class_name = wide(format!("{identifier}-sic"));
+    let window_name = wide(format!("{identifier}-siw"));
+    unsafe {
+        let hwnd = FindWindowW(class_name.as_ptr(), window_name.as_ptr());
+        if hwnd == 0 {
+            return;
+        }
+        let mut process_id = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut process_id);
+        if process_id != 0 {
+            AllowSetForegroundWindow(process_id);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn let_running_instance_take_foreground(_identifier: &str) {}
+
+/// A new player window, built from the configured main window so every window looks and
+/// behaves the same. It has no position, so Windows cascades it off the previous one.
+fn create_player_window(app: &AppHandle, file: Option<String>) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let id = state.window_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let label = format!("player-{id}");
+
+    if let Some(path) = file {
+        let mut book = state
+            .windows
+            .lock()
+            .map_err(|_| "Failed to lock window state".to_string())?;
+        book.occupied.insert(label.clone());
+        book.pending.insert(label.clone(), path);
+    }
+
+    let mut config = app
+        .config()
+        .app
+        .windows
+        .first()
+        .cloned()
+        .ok_or_else(|| "No window configuration found".to_string())?;
+    config.label = label.clone();
+
+    let built = WebviewWindowBuilder::from_config(app, &config)
+        .and_then(|builder| builder.build())
+        .map_err(|error| format!("Failed to create player window: {error}"));
+    let window = match built {
+        Ok(window) => window,
+        Err(error) => {
+            forget_window(app, &label);
+            return Err(error);
+        }
+    };
+    spawn_minimize_watcher(app, label);
+    bring_to_front(&window);
+    Ok(())
+}
+
+/// Drop everything held for a window that has gone away: its transcode, its temp files
+/// and its bookkeeping.
+fn forget_window(app: &AppHandle, label: &str) {
+    let state = app.state::<AppState>();
+    kill_transcode(&state, label);
+    let paths = state
+        .temp_files
+        .lock()
+        .ok()
+        .and_then(|mut temp_files| temp_files.remove(label))
+        .unwrap_or_default();
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
+    if let Ok(mut book) = state.windows.lock() {
+        book.pending.remove(label);
+        book.ready.remove(label);
+        book.occupied.remove(label);
+    }
+    if let Ok(mut last_maximized) = state.last_maximized.lock() {
+        last_maximized.remove(label);
+    };
+}
+
+/// Minimized state has no event to hang off: WebView2 does not fire `visibilitychange`
+/// for a minimize, and tao swallows the WM_SIZE that carries SIZE_MINIMIZED so
+/// `WindowEvent::Resized` never arrives either (both measured — a taskbar minimize
+/// produced no event of any kind). Without a signal, a window minimized by the app's own
+/// button and restored from the taskbar stayed paused forever. So: poll it, cheaply, and
+/// emit only on a change — to that window alone, since each one pauses on its own.
+fn spawn_minimize_watcher(app: &AppHandle, label: String) {
+    let handle = app.clone();
+    thread::spawn(move || {
+        let mut last = false;
+        loop {
+            thread::sleep(MINIMIZE_POLL_INTERVAL);
+            let Some(window) = handle.get_webview_window(&label) else {
+                return;
+            };
+            let Some(is_minimized) = window_is_minimized(&window) else {
+                continue;
+            };
+            if is_minimized != last {
+                last = is_minimized;
+                let _ = handle.emit_to(label.as_str(), "window-minimize-changed", is_minimized);
+            }
+        }
+    });
 }
 
 /// The page announcing that its event listeners are attached. Returns the file this
-/// instance should open: a handover that arrived during startup if there is one,
-/// otherwise this process's own command line.
+/// window should open: one handed to it before its page existed, or — for the main
+/// window only — this process's own command line.
 ///
 /// This exists because the two are genuinely racy — `initialize_plugins` runs before
 /// `setup` creates the window, so a second launch can land before the page exists at all.
 #[tauri::command]
-fn frontend_ready(state: tauri::State<'_, AppState>) -> Option<String> {
-    state.frontend_ready.store(true, Ordering::SeqCst);
-    let pending = state
-        .pending_file
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    pending.or_else(|| initial_file_arg().map(|path| path.to_string_lossy().to_string()))
+fn frontend_ready(state: tauri::State<'_, AppState>, window: WebviewWindow) -> Option<String> {
+    let label = window.label();
+    let pending = state.windows.lock().ok().and_then(|mut book| {
+        book.ready.insert(label.to_string());
+        book.pending.remove(label)
+    });
+    if pending.is_some() {
+        return pending;
+    }
+    if label == "main" {
+        initial_file_arg().map(|path| path.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
+/// The page loaded a video by its own means (Open dialog, drag-drop), so the next file
+/// opened from Explorer must get a window of its own rather than replace this one.
+#[tauri::command]
+fn mark_window_occupied(state: tauri::State<'_, AppState>, window: WebviewWindow) {
+    if let Ok(mut book) = state.windows.lock() {
+        book.occupied.insert(window.label().to_string());
+    }
 }
 
 #[tauri::command]
@@ -597,25 +894,45 @@ fn open_editor(app: AppHandle) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-fn transcode_file(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    file_path: String,
-) -> TranscodeResult {
-    kill_running_transcode(&state);
+fn transcode_failed(error: String) -> TranscodeResult {
+    TranscodeResult {
+        success: false,
+        output_path: None,
+        cancelled: false,
+        error: Some(error),
+    }
+}
 
+/// Async and off the main thread on purpose. A sync command runs on the main thread and
+/// holds the whole invoke queue for its full duration: Cancel could not be delivered until
+/// the transcode it was meant to stop had finished, and — with every window in one
+/// process — every other window's buttons and file loads waited on it too.
+#[tauri::command]
+async fn transcode_file(app: AppHandle, window: WebviewWindow, file_path: String) -> TranscodeResult {
+    let label = window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || transcode_blocking(&app, &label, &file_path))
+        .await
+        .unwrap_or_else(|error| transcode_failed(format!("Transcode task failed: {error}")))
+}
+
+fn transcode_blocking(app: &AppHandle, label: &str, file_path: &str) -> TranscodeResult {
+    let state = app.state::<AppState>();
+    kill_transcode(&state, label);
+
+    let id = state.transcode_counter.fetch_add(1, Ordering::Relaxed) + 1;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
-    let output_path = std::env::temp_dir().join(format!("vp-{}-{stamp}.mp4", std::process::id()));
+    // The job id keeps two windows that start in the same millisecond off one file.
+    let output_path =
+        std::env::temp_dir().join(format!("vp-{}-{stamp}-{id}.mp4", std::process::id()));
 
     let mut command = Command::new("ffmpeg");
     command
         .args([
             "-i",
-            &file_path,
+            file_path,
             "-c:v",
             "libx264",
             "-preset",
@@ -636,18 +953,12 @@ fn transcode_file(
     no_window(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => {
-            return TranscodeResult {
-                success: false,
-                output_path: None,
-                cancelled: false,
-                error: Some(error.to_string()),
-            };
-        }
+        Err(error) => return transcode_failed(error.to_string()),
     };
 
     if let Some(stderr) = child.stderr.take() {
         let app_for_progress = app.clone();
+        let label = label.to_string();
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
             let mut duration = None;
@@ -659,27 +970,32 @@ fn transcode_file(
                     (duration, parse_after(&line, "time=").and_then(parse_timestamp))
                 {
                     let pct = ((current / duration) * 100.0).round().clamp(0.0, 99.0) as u8;
-                    let _ = app_for_progress.emit("video-transcode-progress", pct);
+                    let _ = app_for_progress.emit_to(label.as_str(), "video-transcode-progress", pct);
                 }
             }
         });
     }
 
-    if let Ok(mut guard) = state.ffmpeg.lock() {
-        *guard = Some(child);
+    match state.transcodes.lock() {
+        Ok(mut jobs) => {
+            jobs.insert(label.to_string(), TranscodeJob { id, child });
+        }
+        Err(_) => {
+            let _ = child.kill();
+            return transcode_failed("Failed to lock transcode state".to_string());
+        }
     }
 
     loop {
         let status = {
-            let Ok(mut guard) = state.ffmpeg.lock() else {
-                return TranscodeResult {
-                    success: false,
-                    output_path: None,
-                    cancelled: false,
-                    error: Some("Failed to lock ffmpeg state".to_string()),
-                };
+            let Ok(mut jobs) = state.transcodes.lock() else {
+                return transcode_failed("Failed to lock transcode state".to_string());
             };
-            let Some(child) = guard.as_mut() else {
+            // Gone, or replaced by a newer job for this window: this one was cancelled,
+            // and `kill_transcode` has already waited for its ffmpeg to exit.
+            let Some(job) = jobs.get_mut(label).filter(|job| job.id == id) else {
+                drop(jobs);
+                let _ = fs::remove_file(&output_path);
                 return TranscodeResult {
                     success: false,
                     output_path: None,
@@ -687,14 +1003,14 @@ fn transcode_file(
                     error: None,
                 };
             };
-            match child.try_wait() {
+            match job.child.try_wait() {
                 Ok(Some(status)) => {
-                    *guard = None;
+                    jobs.remove(label);
                     Some(Ok(status))
                 }
                 Ok(None) => None,
                 Err(error) => {
-                    *guard = None;
+                    jobs.remove(label);
                     Some(Err(error))
                 }
             }
@@ -703,8 +1019,22 @@ fn transcode_file(
         if let Some(status) = status {
             return match status {
                 Ok(status) if status.success() => {
+                    // The window closed while ffmpeg finished: nobody will play this or
+                    // ever clean it up.
+                    if app.get_webview_window(label).is_none() {
+                        let _ = fs::remove_file(&output_path);
+                        return TranscodeResult {
+                            success: false,
+                            output_path: None,
+                            cancelled: true,
+                            error: None,
+                        };
+                    }
                     if let Ok(mut temp_files) = state.temp_files.lock() {
-                        temp_files.insert(output_path.clone());
+                        temp_files
+                            .entry(label.to_string())
+                            .or_default()
+                            .insert(output_path.clone());
                     }
                     TranscodeResult {
                         success: true,
@@ -715,21 +1045,11 @@ fn transcode_file(
                 }
                 Ok(status) => {
                     let _ = fs::remove_file(&output_path);
-                    TranscodeResult {
-                        success: false,
-                        output_path: None,
-                        cancelled: false,
-                        error: Some(format!("ffmpeg exited with code {:?}", status.code())),
-                    }
+                    transcode_failed(format!("ffmpeg exited with code {:?}", status.code()))
                 }
                 Err(error) => {
                     let _ = fs::remove_file(&output_path);
-                    TranscodeResult {
-                        success: false,
-                        output_path: None,
-                        cancelled: false,
-                        error: Some(error.to_string()),
-                    }
+                    transcode_failed(error.to_string())
                 }
             };
         }
@@ -739,8 +1059,8 @@ fn transcode_file(
 }
 
 #[tauri::command]
-fn cancel_transcode(state: tauri::State<'_, AppState>) {
-    kill_running_transcode(&state);
+fn cancel_transcode(state: tauri::State<'_, AppState>, window: WebviewWindow) {
+    kill_transcode(&state, window.label());
 }
 
 /// A-B crop rectangle, as fractions (0.0–1.0) of the displayed video frame. Kept as
@@ -810,8 +1130,25 @@ fn is_same_video_file(a: String, b: String) -> bool {
     is_same_file(Path::new(&a), Path::new(&b))
 }
 
+/// Async for the same reason as `transcode_file`: a cropped cut is a full re-encode, and
+/// as a sync command it held every window's invoke queue until it finished.
 #[tauri::command]
-fn save_section(
+async fn save_section(
+    file_path: String,
+    start: f64,
+    end: f64,
+    output_path: String,
+    strip_audio: bool,
+    crop: Option<CropRect>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_section_blocking(file_path, start, end, output_path, strip_audio, crop)
+    })
+    .await
+    .map_err(|error| format!("Save task failed: {error}"))?
+}
+
+fn save_section_blocking(
     file_path: String,
     start: f64,
     end: f64,
@@ -920,12 +1257,23 @@ fn save_section(
     }
 }
 
+/// Deletes one of this window's own transcoded temp files — never a path it didn't get
+/// from `transcode_file`, and never another window's.
 #[tauri::command]
-fn cleanup_temp(state: tauri::State<'_, AppState>, file_path: String) {
+fn cleanup_temp(state: tauri::State<'_, AppState>, window: WebviewWindow, file_path: String) {
     let path = PathBuf::from(file_path);
-    let _ = fs::remove_file(&path);
-    if let Ok(mut temp_files) = state.temp_files.lock() {
-        temp_files.remove(&path);
+    let owned = state
+        .temp_files
+        .lock()
+        .ok()
+        .and_then(|mut temp_files| {
+            temp_files
+                .get_mut(window.label())
+                .map(|paths| paths.remove(&path))
+        })
+        .unwrap_or(false);
+    if owned {
+        let _ = fs::remove_file(&path);
     }
 }
 
@@ -950,17 +1298,17 @@ fn window_minimize(window: WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn window_toggle_maximize(window: WebviewWindow) -> Result<(), String> {
-    if window.is_maximized().map_err(|error| error.to_string())? {
-        window.unmaximize().map_err(|error| error.to_string())?;
-        window
-            .emit("window-maximize-changed", false)
-            .map_err(|error| error.to_string())?;
-    } else {
+    // emit_to, not emit: `emit` reaches every window's listeners, whichever window it is
+    // called on, so maximizing one would flip every window's titlebar glyph.
+    let next = !window.is_maximized().map_err(|error| error.to_string())?;
+    if next {
         window.maximize().map_err(|error| error.to_string())?;
-        window
-            .emit("window-maximize-changed", true)
-            .map_err(|error| error.to_string())?;
+    } else {
+        window.unmaximize().map_err(|error| error.to_string())?;
     }
+    window
+        .emit_to(window.label(), "window-maximize-changed", next)
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -981,51 +1329,53 @@ fn window_start_drag(window: WebviewWindow) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    let_running_instance_take_foreground(&context.config().identifier);
+
+    let state = AppState::default();
+
+    // Seed the double-launch dedupe with this process's own file, and do it here rather
+    // than in `setup`: the single-instance plugin can already accept a handover while the
+    // main window is still being created, which is before `setup` runs. Without the seed
+    // the second half of a double launch opens a duplicate window of that very file.
+    if let Some(path) = initial_file_arg() {
+        if let Ok(mut last) = state.last_external_open.lock() {
+            *last = Some((path.to_string_lossy().to_string(), Instant::now()));
+        }
+    }
+
     tauri::Builder::default()
-        .manage(AppState::default())
-        // Registered first, per the plugin's own guidance. The callback parks the path
-        // and hands off to a background thread rather than doing the work inline: the
-        // plugin runs this synchronously inside the window procedure while the launching
-        // process is blocked in a cross-process SendMessageW, so anything slow (or
-        // anything that pumps messages, such as building a window) deadlocks the app
-        // permanently. Explorer opening several selected files at once is exactly that
-        // burst. See memory note `tauri-single-instance-window-hang`.
+        .manage(state)
+        // Registered first, per the plugin's own guidance. Every later launch — a file
+        // double-clicked in Explorer, "Open with", the Start menu — lands here, and gets a
+        // player window of its own rather than replacing the video in an existing one.
+        // Queue only: `request_open` explains why a window cannot be built from here.
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             let cwd = PathBuf::from(cwd);
-            if let Some(path) = first_video_arg(argv.into_iter().skip(1), Some(&cwd)) {
-                if let Ok(mut slot) = app.state::<AppState>().pending_file.lock() {
-                    *slot = Some(path.to_string_lossy().to_string());
-                }
-            }
-            let app = app.clone();
-            thread::spawn(move || {
-                surface_main_window(&app);
-                deliver_pending_file(&app);
-            });
+            let file = first_video_arg(argv.into_iter().skip(1), Some(&cwd))
+                .map(|path| path.to_string_lossy().to_string());
+            request_open(app, file);
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            // Minimized state has no event to hang off: WebView2 does not fire
-            // `visibilitychange` for a minimize, and tao swallows the WM_SIZE that
-            // carries SIZE_MINIMIZED so `WindowEvent::Resized` never arrives either
-            // (both measured — a taskbar minimize produced no event of any kind).
-            // Without a signal, a window minimized by the app's own button and restored
-            // from the taskbar stayed paused forever. So: poll it, cheaply, and emit only
-            // on a change.
-            let handle = app.handle().clone();
-            thread::spawn(move || loop {
-                thread::sleep(Duration::from_millis(400));
-                let Some(window) = handle.get_webview_window("main") else {
-                    continue;
-                };
-                let Some(is_minimized) = window_is_minimized(&window) else {
-                    continue;
-                };
-                let state = handle.state::<AppState>();
-                if state.last_minimized.swap(is_minimized, Ordering::SeqCst) != is_minimized {
-                    let _ = handle.emit("window-minimize-changed", is_minimized);
+            if let Some(window) = app.get_webview_window("main") {
+                // Launched with a file: that is the main window's video, so an external
+                // open arriving before its page has loaded must not be handed to it.
+                if initial_file_arg().is_some() {
+                    if let Ok(mut book) = app.state::<AppState>().windows.lock() {
+                        book.occupied.insert(window.label().to_string());
+                    }
                 }
-            });
+                spawn_minimize_watcher(app.handle(), window.label().to_string());
+            }
+
+            // Only now can an external open safely build a window: the main window and
+            // its webview are fully created, so a build cannot nest inside their message
+            // pump. Anything that arrived during startup has been waiting for this.
+            app.state::<AppState>()
+                .ready_for_windows
+                .store(true, Ordering::SeqCst);
+            drain_open_requests(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1037,6 +1387,7 @@ pub fn run() {
             get_editor_path,
             get_folder_files,
             get_subtitles,
+            mark_window_occupied,
             open_editor,
             set_autoplay_switched,
             set_editor_path,
@@ -1052,17 +1403,8 @@ pub fn run() {
             window_toggle_maximize
         ])
         .on_window_event(|window, event| match event {
-            tauri::WindowEvent::CloseRequested { .. } => {
-                let state = window.state::<AppState>();
-                kill_running_transcode(&state);
-                let paths = state
-                    .temp_files
-                    .lock()
-                    .map(|mut temp_files| temp_files.drain().collect::<Vec<_>>())
-                    .unwrap_or_default();
-                for path in paths {
-                    let _ = fs::remove_file(path);
-                }
+            tauri::WindowEvent::Destroyed => {
+                forget_window(window.app_handle(), window.label());
             }
             // The titlebar button used to track maximized state only when the app itself
             // did the maximizing. Win+Up, Aero Snap, a taskbar restore and the drag
@@ -1072,14 +1414,24 @@ pub fn run() {
             // Guarded on change so a drag-resize does not emit on every frame.
             tauri::WindowEvent::Resized(_) => {
                 if let Ok(is_maximized) = window.is_maximized() {
-                    let state = window.state::<AppState>();
-                    if state.last_maximized.swap(is_maximized, Ordering::SeqCst) != is_maximized {
-                        let _ = window.emit("window-maximize-changed", is_maximized);
+                    let label = window.label();
+                    let changed = window
+                        .state::<AppState>()
+                        .last_maximized
+                        .lock()
+                        .map(|mut last| {
+                            last.insert(label.to_string(), is_maximized).unwrap_or(false)
+                                != is_maximized
+                        })
+                        .unwrap_or(false);
+                    if changed {
+                        let _ = window.emit_to(label, "window-maximize-changed", is_maximized);
                     }
                 }
-                // Minimize/restore is watched by the poll in `setup` instead: tao filters
-                // out the WM_SIZE that carries SIZE_MINIMIZED, so Resized never fires for
-                // it, and WebView2 fires no `visibilitychange` either (both measured).
+                // Minimize/restore is watched by `spawn_minimize_watcher` instead: tao
+                // filters out the WM_SIZE that carries SIZE_MINIMIZED, so Resized never
+                // fires for it, and WebView2 fires no `visibilitychange` either (both
+                // measured).
             }
             tauri::WindowEvent::ScaleFactorChanged { new_inner_size, .. } => {
                 // WebView2 loses its render surface when moved to a monitor with a
@@ -1089,6 +1441,6 @@ pub fn run() {
             }
             _ => {}
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }

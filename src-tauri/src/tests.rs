@@ -106,7 +106,7 @@ fn overwriting_the_source_in_place_produces_the_cut() {
     make_clip(&clip, 10);
 
     let path = clip.to_string_lossy().to_string();
-    save_section(path.clone(), 3.0, 10.0, path, false, None).expect("save should succeed");
+    save_section_blocking(path.clone(), 3.0, 10.0, path, false, None).expect("save should succeed");
 
     assert!(clip.exists(), "the original was deleted");
     let duration = duration_of(&clip);
@@ -134,7 +134,7 @@ fn case_differing_destination_does_not_truncate_the_source() {
         "these must resolve to one file for this test to mean anything"
     );
 
-    save_section(source, 3.0, 10.0, destination, false, None).expect("save should succeed");
+    save_section_blocking(source, 3.0, 10.0, destination, false, None).expect("save should succeed");
 
     let duration = duration_of(&clip);
     assert!(
@@ -159,7 +159,7 @@ fn a_failed_save_leaves_an_existing_destination_alone() {
     make_clip(&destination, 4);
     let before = fs::read(&destination).expect("read destination");
 
-    let result = save_section(
+    let result = save_section_blocking(
         broken.to_string_lossy().to_string(),
         0.0,
         2.0,
@@ -178,7 +178,7 @@ fn a_failed_save_leaves_an_existing_destination_alone() {
 fn a_missing_source_is_rejected_before_ffmpeg_runs() {
     let dir = test_dir("missing");
     let destination = dir.join("out.mp4");
-    let result = save_section(
+    let result = save_section_blocking(
         dir.join("nope.mp4").to_string_lossy().to_string(),
         0.0,
         2.0,
@@ -197,8 +197,8 @@ fn an_empty_or_inverted_section_is_rejected() {
     fs::write(&clip, b"placeholder").expect("write placeholder");
     let out = dir.join("out.mp4").to_string_lossy().to_string();
     let src = clip.to_string_lossy().to_string();
-    assert!(save_section(src.clone(), 5.0, 5.0, out.clone(), false, None).is_err());
-    assert!(save_section(src, 8.0, 2.0, out, false, None).is_err());
+    assert!(save_section_blocking(src.clone(), 5.0, 5.0, out.clone(), false, None).is_err());
+    assert!(save_section_blocking(src, 8.0, 2.0, out, false, None).is_err());
 }
 
 #[test]

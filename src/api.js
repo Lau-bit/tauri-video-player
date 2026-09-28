@@ -10,6 +10,14 @@ if (!invoke || !listen || !dialog || !convertFileSrc) {
   console.error('Tauri API is not available.');
 }
 
+// Every player window runs in one process, and a plain `listen` hears every window's
+// events: Tauri delivers an event aimed at one window to every listener registered for
+// "any" target — so a file dropped on one window loaded in all of them. Listen as this
+// window only.
+const windowLabel = tauri?.webviewWindow?.getCurrentWebviewWindow?.()?.label;
+const listenHere = (event, handler) =>
+  listen(event, handler, windowLabel ? { target: { kind: 'WebviewWindow', label: windowLabel } } : undefined);
+
 const VIDEO_FILTERS = [
   {
     name: 'Video Files',
@@ -42,7 +50,7 @@ window.videoAPI = {
 
   onMaximizeChange: callback => {
     let unlisten = null;
-    listen('window-maximize-changed', event => callback(event.payload)).then(fn => {
+    listenHere('window-maximize-changed', event => callback(event.payload)).then(fn => {
       unlisten = fn;
     });
     return () => {
@@ -87,7 +95,7 @@ window.videoAPI = {
   cleanupTemp: filePath => invoke('cleanup_temp', { filePath }),
   onTranscodeProgress: callback => {
     let unlisten = null;
-    listen('video-transcode-progress', event => callback(event.payload)).then(fn => {
+    listenHere('video-transcode-progress', event => callback(event.payload)).then(fn => {
       unlisten = fn;
     });
     return () => {
@@ -97,24 +105,29 @@ window.videoAPI = {
 
   // Resolves only once the listener is actually registered, so the page can tell the
   // backend it is ready without a gap a handover could fall into.
-  onOpenFile: callback => listen('video-open-file', event => callback(event.payload)),
+  onOpenFile: callback => listenHere('video-open-file', event => callback(event.payload)),
 
   // Announces that the page can receive files, and returns the one it should open:
-  // a second launch that arrived during startup, otherwise this process's own argument.
+  // a file handed to this window before its page existed, otherwise (main window only)
+  // this process's own argument.
   frontendReady: () => invoke('frontend_ready'),
+
+  // This window now has a video, so the next file opened from Explorer gets a window of
+  // its own instead of replacing it.
+  markWindowOccupied: () => invoke('mark_window_occupied'),
 
   getSubtitles: filePath => invoke('get_subtitles', { filePath }),
 
   onMinimizeChange: callback => {
     let unlisten = null;
-    listen('window-minimize-changed', event => callback(event.payload)).then(fn => {
+    listenHere('window-minimize-changed', event => callback(event.payload)).then(fn => {
       unlisten = fn;
     });
     return () => {
       if (unlisten) unlisten();
     };
   },
-  onTauriDragEnter: callback => listen('tauri://drag-enter', event => callback(event.payload)),
-  onTauriDragLeave: callback => listen('tauri://drag-leave', event => callback(event.payload)),
-  onTauriDragDrop: callback => listen('tauri://drag-drop', event => callback(event.payload)),
+  onTauriDragEnter: callback => listenHere('tauri://drag-enter', event => callback(event.payload)),
+  onTauriDragLeave: callback => listenHere('tauri://drag-leave', event => callback(event.payload)),
+  onTauriDragDrop: callback => listenHere('tauri://drag-drop', event => callback(event.payload)),
 };
