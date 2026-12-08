@@ -106,6 +106,7 @@ async function updateMaximizeBtn(isMax) {
   // □ = maximize, ⧉ = restore
   btnMaximize.textContent = isMax ? '\u29C9' : '\u25A1';
   btnMaximize.title = isMax ? 'Restore' : 'Maximize';
+  btnMaximize.classList.toggle('is-restore', isMax); // the two glyphs need different sizes
 }
 
 window.videoAPI.isMaximized().then(updateMaximizeBtn);

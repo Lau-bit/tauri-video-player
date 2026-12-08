@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Mutex,
+        Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -26,6 +26,39 @@ const FOLDER_CACHE_TTL: Duration = Duration::from_secs(60);
 /// shell's per-process spawn latency. Without this, one double-click opened two windows.
 const EXTERNAL_OPEN_DEDUPE_WINDOW: Duration = Duration::from_millis(750);
 const MINIMIZE_POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+/// The app handle, for threads of our own. **A background thread must never clone or
+/// drop an `AppHandle`, `WebviewWindow` or `Webview`** — not even via
+/// `get_webview_window`, `webview_windows` or `emit_to`, which clone them internally.
+///
+/// Every one of those holds tauri-runtime-wry's `Context`, which holds tao's
+/// `EventLoopWindowTarget`, whose `runner_shared` is an **`Rc`** (non-atomic refcount;
+/// still `Rc` in tao 0.37.1). `Context` is `unsafe impl Send + Sync`, so the compiler lets
+/// it cross threads, and a clone or drop off the main thread races the main thread's own.
+/// A lost update either wraps the count — Rc's overflow check is `ud2`, i.e.
+/// STATUS_ILLEGAL_INSTRUCTION (c000001d) — or frees the event-loop runner early, i.e. an
+/// access violation (c0000005) inside tao's event loop. Both are in the crash dumps of
+/// 2026-11-02, 12-05 and 12-07: the window just vanished, usually with several windows
+/// open and being minimized/maximized (each WM_SIZE makes the main thread clone it too).
+/// The clones came from a per-window minimize poller calling `get_webview_window` at
+/// 2.5 Hz for the window's whole life.
+///
+/// So: set once, on the main thread; a background thread only ever *borrows* it to call
+/// `run_on_main_thread` (which merely posts to the event-loop proxy) and does every
+/// window/webview operation inside the closure it posts.
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// Post `f` to the main thread with the app handle. Safe to call from any thread. Before
+/// `setup` has run there is no handle yet, and `f` is dropped.
+fn on_main_thread(f: impl FnOnce(&AppHandle) + Send + 'static) {
+    if let Some(app) = APP.get() {
+        let _ = app.run_on_main_thread(move || {
+            if let Some(app) = APP.get() {
+                f(app);
+            }
+        });
+    }
+}
 
 #[derive(Clone)]
 struct FolderCacheEntry {
@@ -70,6 +103,8 @@ struct AppState {
     /// Last maximized state broadcast to each window, so a drag-resize does not emit on
     /// every frame.
     last_maximized: Mutex<HashMap<String, bool>>,
+    /// Last minimized state broadcast to each window. Touched only on the main thread.
+    last_minimized: Mutex<HashMap<String, bool>>,
 }
 
 struct TranscodeJob {
@@ -586,11 +621,9 @@ fn request_open(app: &AppHandle, file: Option<String>) {
 
     // Hop off this thread before reaching for the main one: from the window procedure
     // `run_on_main_thread` would run inline, and the launcher must be released promptly.
-    let handle = app.clone();
-    thread::spawn(move || {
-        let app = handle.clone();
-        let _ = handle.run_on_main_thread(move || drain_open_requests(&app));
-    });
+    // Through `APP`, not a cloned handle — see there. Before `setup` it is unset and this
+    // does nothing, which is fine: `setup` drains the queue itself once it is ready.
+    thread::spawn(|| on_main_thread(drain_open_requests));
 }
 
 /// Turn queued opens into windows on the main thread, strictly one build at a time.
@@ -769,7 +802,6 @@ fn create_player_window(app: &AppHandle, file: Option<String>) -> Result<(), Str
             return Err(error);
         }
     };
-    spawn_minimize_watcher(app, label);
     bring_to_front(&window);
     Ok(())
 }
@@ -796,6 +828,9 @@ fn forget_window(app: &AppHandle, label: &str) {
     if let Ok(mut last_maximized) = state.last_maximized.lock() {
         last_maximized.remove(label);
     };
+    if let Ok(mut last_minimized) = state.last_minimized.lock() {
+        last_minimized.remove(label);
+    };
 }
 
 /// Minimized state has no event to hang off: WebView2 does not fire `visibilitychange`
@@ -804,24 +839,35 @@ fn forget_window(app: &AppHandle, label: &str) {
 /// produced no event of any kind). Without a signal, a window minimized by the app's own
 /// button and restored from the taskbar stayed paused forever. So: poll it, cheaply, and
 /// emit only on a change — to that window alone, since each one pauses on its own.
-fn spawn_minimize_watcher(app: &AppHandle, label: String) {
-    let handle = app.clone();
-    thread::spawn(move || {
-        let mut last = false;
-        loop {
-            thread::sleep(MINIMIZE_POLL_INTERVAL);
-            let Some(window) = handle.get_webview_window(&label) else {
-                return;
-            };
-            let Some(is_minimized) = window_is_minimized(&window) else {
-                continue;
-            };
-            if is_minimized != last {
-                last = is_minimized;
-                let _ = handle.emit_to(label.as_str(), "window-minimize-changed", is_minimized);
-            }
-        }
+///
+/// One ticker for the whole app. The thread only keeps time; the polling itself runs on
+/// the main thread, because touching a window from here is what crashed the app (see
+/// `APP`). It used to be a thread per window calling `get_webview_window` directly.
+fn spawn_minimize_watcher() {
+    thread::spawn(|| loop {
+        thread::sleep(MINIMIZE_POLL_INTERVAL);
+        on_main_thread(poll_minimized_windows);
     });
+}
+
+/// Main thread only.
+fn poll_minimized_windows(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    for (label, window) in app.webview_windows() {
+        let Some(is_minimized) = window_is_minimized(&window) else {
+            continue;
+        };
+        let changed = state
+            .last_minimized
+            .lock()
+            .map(|mut last| {
+                last.insert(label.clone(), is_minimized).unwrap_or(false) != is_minimized
+            })
+            .unwrap_or(false);
+        if changed {
+            let _ = app.emit_to(label.as_str(), "window-minimize-changed", is_minimized);
+        }
+    }
 }
 
 /// The page announcing that its event listeners are attached. Returns the file this
@@ -957,7 +1003,8 @@ fn transcode_blocking(app: &AppHandle, label: &str, file_path: &str) -> Transcod
     };
 
     if let Some(stderr) = child.stderr.take() {
-        let app_for_progress = app.clone();
+        // No `app.clone()` and no `emit_to` from here: both clone the runtime context off
+        // the main thread (see `APP`). This runs on a blocking-pool thread already.
         let label = label.to_string();
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
@@ -970,7 +1017,10 @@ fn transcode_blocking(app: &AppHandle, label: &str, file_path: &str) -> Transcod
                     (duration, parse_after(&line, "time=").and_then(parse_timestamp))
                 {
                     let pct = ((current / duration) * 100.0).round().clamp(0.0, 99.0) as u8;
-                    let _ = app_for_progress.emit_to(label.as_str(), "video-transcode-progress", pct);
+                    let label = label.clone();
+                    on_main_thread(move |app| {
+                        let _ = app.emit_to(label.as_str(), "video-transcode-progress", pct);
+                    });
                 }
             }
         });
@@ -1020,8 +1070,14 @@ fn transcode_blocking(app: &AppHandle, label: &str, file_path: &str) -> Transcod
             return match status {
                 Ok(status) if status.success() => {
                     // The window closed while ffmpeg finished: nobody will play this or
-                    // ever clean it up.
-                    if app.get_webview_window(label).is_none() {
+                    // ever clean it up. Asked of our own book, not `get_webview_window`,
+                    // which would clone a webview on this thread (see `APP`).
+                    let window_alive = state
+                        .windows
+                        .lock()
+                        .map(|book| book.ready.contains(label))
+                        .unwrap_or(false);
+                    if !window_alive {
                         let _ = fs::remove_file(&output_path);
                         return TranscodeResult {
                             success: false,
@@ -1358,6 +1414,11 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            // Cloned here, on the main thread, and never dropped. Set before the drain
+            // below, so a handover that found it unset is still picked up by that drain.
+            let _ = APP.set(app.handle().clone());
+            spawn_minimize_watcher();
+
             if let Some(window) = app.get_webview_window("main") {
                 // Launched with a file: that is the main window's video, so an external
                 // open arriving before its page has loaded must not be handed to it.
@@ -1366,7 +1427,6 @@ pub fn run() {
                         book.occupied.insert(window.label().to_string());
                     }
                 }
-                spawn_minimize_watcher(app.handle(), window.label().to_string());
             }
 
             // Only now can an external open safely build a window: the main window and

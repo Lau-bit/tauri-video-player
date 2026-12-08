@@ -60,7 +60,10 @@ input:focus {
   justify-content: space-between;
   z-index: 200;
   -webkit-app-region: drag;
-  background: rgba(10, 10, 10, 0.85);
+  /* Dark grey, not the near-black of the page: image-viewer-tauri has the same frameless
+     near-black bar and identical buttons, and the bar is how the two are told apart. */
+  background: #1f1f1f;
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.06);
 }
 
 #titlebar-drag {
@@ -93,6 +96,18 @@ input:focus {
 #titlebar-controls button:hover {
   background: var(--btn-hover);
   color: var(--text);
+}
+
+/* Sized by eye against ✕: at a shared 13px, □ draws ~8px wide to ✕'s ~12px, and it also
+   sits low in its em box (the padding lifts it). ⧉ is drawn larger, so it gets less. */
+#titlebar-controls #btn-maximize {
+  font-size: 18px;
+  padding-bottom: 4px;
+}
+
+#titlebar-controls #btn-maximize.is-restore {
+  font-size: 12px;
+  padding-bottom: 0;
 }
 
 #btn-close:hover {
