@@ -471,6 +471,23 @@ function adjustPlaybackRate(delta) {
   setPlaybackRate(state.playbackRate + delta);
 }
 
+// ←/→ jump 5 s of watching time at the current speed, i.e. 5 × rate of video time.
+const SEEK_STEP_BASE_SECONDS = 5;
+function seekStepSeconds() {
+  return SEEK_STEP_BASE_SECONDS * state.playbackRate;
+}
+
+// Ctrl+↑/↓: coarse steps that land on the 0.25× grid, so 1.05× → 1.25× (not 1.30×).
+// [ and ] stay the fine 0.05× nudge.
+const PLAYBACK_RATE_COARSE_STEP = 0.25;
+function stepPlaybackRateCoarse(direction) {
+  const units = state.playbackRate / PLAYBACK_RATE_COARSE_STEP;
+  const next = direction > 0
+    ? Math.floor(units + 1e-6) + 1
+    : Math.ceil(units - 1e-6) - 1;
+  setPlaybackRate(next * PLAYBACK_RATE_COARSE_STEP);
+}
+
 // ==============================
 // Loop
 // ==============================
@@ -1518,7 +1535,7 @@ document.addEventListener('keydown', async (e) => {
   // Blur any focused UI control on keyboard shortcuts to prevent focus ring highlights.
   // Volume/speed bars keep focus only when navigated with their own arrow keys.
   if (focused && focused !== document.body) {
-    const keepFocus = isRangeInput &&
+    const keepFocus = isRangeInput && !e.ctrlKey &&
       (focused === volumeBar || focused === speedBar) &&
       (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown');
     if (!keepFocus) focused.blur();
@@ -1547,10 +1564,12 @@ document.addEventListener('keydown', async (e) => {
     // clamping at 0 asks for a position the element cannot reach and it silently stays
     // put. Right-arrow no longer needs a finite duration either — seeking forward in a
     // stream of unknown length is perfectly meaningful.
+    // The jump is 5 s of *watching time* at the current speed: 5 × rate of video time
+    // (0.25× → 1.25 s, 1× → 5 s, 2× → 10 s).
     case e.key === 'ArrowLeft' && focused !== volumeBar && focused !== speedBar: {
       e.preventDefault();
       const leftMin = state.sectionLoop ? state.sectionStart : state.timeOrigin;
-      video.currentTime = Math.max(leftMin, video.currentTime - 5);
+      video.currentTime = Math.max(leftMin, video.currentTime - seekStepSeconds());
       break;
     }
 
@@ -1560,7 +1579,7 @@ document.addEventListener('keydown', async (e) => {
       const rightMax = state.sectionLoop
         ? state.sectionEnd
         : (span === null ? Infinity : state.timeOrigin + span);
-      video.currentTime = Math.min(rightMax, video.currentTime + 5);
+      video.currentTime = Math.min(rightMax, video.currentTime + seekStepSeconds());
       break;
     }
 
@@ -1579,6 +1598,22 @@ document.addEventListener('keydown', async (e) => {
     case (e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey: {
       e.preventDefault();
       toggleSubtitles();
+      break;
+    }
+
+    // Ctrl+↑/↓ = speed. Must precede the plain ↑/↓ volume cases, which don't check Ctrl.
+    // Works even with a slider focused (the blur above already released it).
+    case e.ctrlKey && !e.metaKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown'): {
+      e.preventDefault();
+      stepPlaybackRateCoarse(e.key === 'ArrowUp' ? 1 : -1);
+      break;
+    }
+
+    // Normal (1×) speed: plain 0, or Ctrl+0 to pair with Ctrl+↑/↓ (also swallows
+    // WebView2's zoom-reset on that chord).
+    case e.key === '0' && !e.metaKey: {
+      e.preventDefault();
+      setPlaybackRate(1);
       break;
     }
 
@@ -1606,12 +1641,6 @@ document.addEventListener('keydown', async (e) => {
     case e.key === ']' && !e.ctrlKey && !e.metaKey: {
       e.preventDefault();
       adjustPlaybackRate(PLAYBACK_RATE_STEP);
-      break;
-    }
-
-    case e.key === '0' && !e.ctrlKey && !e.metaKey: {
-      e.preventDefault();
-      setPlaybackRate(1);
       break;
     }
 

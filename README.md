@@ -41,12 +41,13 @@ npm run check      # syntax-check the JS files
 | Key | Action |
 |-----|--------|
 | `Space` | Play / Pause |
-| `←` / `→` | Seek ±5 s |
+| `←` / `→` | Seek ±5 s × speed (1.25 s at 0.25×, 10 s at 2×) |
 | `,` / `.` | Step one frame back / forward (pauses) |
 | `C` | Toggle subtitles (when a sidecar file exists) |
 | `↑` / `↓` | Volume ±10% |
+| `Ctrl+↑` / `Ctrl+↓` | Speed ±0.25× (snaps to 0.25× steps) |
 | `[` / `]` | Speed −/+ 0.05× |
-| `0` | Reset speed to 1× |
+| `0` or `Ctrl+0` | Normal speed (1×) |
 | `F` | Toggle fullscreen |
 | `L` | Toggle loop |
 | `A` | Toggle auto-switch to next video |
