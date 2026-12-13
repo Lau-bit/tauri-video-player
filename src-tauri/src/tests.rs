@@ -371,3 +371,46 @@ fn parked_fallback_name_does_not_collide() {
     fs::write(&first, b"x").expect("write first");
     assert_eq!(unique_sibling(&target), dir.join("Clip (2).mp4"));
 }
+
+// ---- Frame table (precision seek) ----
+
+fn probe_lines(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.lines().map(str::to_string)
+}
+
+#[test]
+fn frame_probe_sorts_b_frame_decode_order_and_marks_keyframes() {
+    // Decode order of an IPBB stream: presentation order is 0, 3, 1, 2 frames.
+    let out = "stream|r_frame_rate=30/1|avg_frame_rate=30/1\n\
+               packet|pts_time=0.000000|flags=K__\n\
+               packet|pts_time=0.100000|flags=___\n\
+               packet|pts_time=0.033333|flags=___\n\
+               packet|pts_time=0.066667|flags=___\n";
+    let table = parse_frame_probe(probe_lines(out));
+    assert_eq!(table.pts, vec![0.0, 0.033333, 0.066667, 0.1]);
+    assert_eq!(table.keyframes, vec![0]);
+    assert_eq!(table.nominal_fps, Some(30.0));
+}
+
+#[test]
+fn frame_probe_skips_edit_list_discards_and_missing_pts() {
+    let out = "packet|pts_time=-0.066667|flags=K_D\n\
+               packet|pts_time=N/A|flags=___\n\
+               packet|pts_time=0.000000|flags=K__\n\
+               packet|pts_time=0.040000|flags=___\n\
+               packet|pts_time=0.040000|flags=___\n\
+               stream|r_frame_rate=0/0|avg_frame_rate=25/1\n";
+    let table = parse_frame_probe(probe_lines(out));
+    assert_eq!(table.pts, vec![0.0, 0.04], "discarded, N/A and duplicate pts dropped");
+    assert_eq!(table.keyframes, vec![0]);
+    assert_eq!(table.nominal_fps, None, "0/0 is not a rate");
+    assert_eq!(table.avg_fps, Some(25.0));
+}
+
+#[test]
+fn frame_rate_parsing_rejects_nonsense() {
+    assert_eq!(parse_rate("30000/1001").map(|r| (r * 1000.0).round()), Some(29970.0));
+    assert_eq!(parse_rate("90000/1"), None);
+    assert_eq!(parse_rate("1/0"), None);
+    assert_eq!(parse_rate("garbage"), None);
+}

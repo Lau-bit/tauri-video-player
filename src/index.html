@@ -81,6 +81,22 @@
   <!-- Controls bar — permanent strip below the video -->
   <div id="controls">
 
+    <!-- Precision seek: a second, frame-exact seek layer just above the main seekbar.
+         Its row is reserved while the Frame toggle (P) is on; the bar itself shows only
+         while paused or while the main bar is being dragged. -->
+    <div id="fine-row">
+      <div id="fine-readout" title="Current frame and exact time — click or press G to jump to a frame or time">
+        <span id="fine-frame">&mdash;</span>
+        <span id="fine-time"></span>
+        <input id="fine-goto" type="text" spellcheck="false" autocomplete="off"
+               placeholder="frame, +/-n, or 1:23.456">
+      </div>
+      <div id="fine-wrap" title="Drag or click to pick a frame · wheel steps frames (Shift ×10) · Ctrl+wheel zooms">
+        <canvas id="fine-canvas"></canvas>
+      </div>
+      <span id="fine-rate"></span>
+    </div>
+
     <!-- Seek bar -->
     <div id="seekbar-row">
       <div id="seekbar-wrap">
@@ -118,6 +134,7 @@
           <button id="btn-speed-reset" title="Normal speed (0)">1x</button>
           <button id="btn-speed-up" title="Speed up (Ctrl+↑ / ])">+</button>
         </div>
+        <button id="btn-fine-seek" class="toggle-btn" title="Frame-accurate seek bar, shown while paused (P)">Frame</button>
         <button id="btn-loop" class="toggle-btn" title="Loop (L)">Loop</button>
         <button id="btn-section-loop" class="toggle-btn" title="Loop section A-B — drag markers on seekbar to set range">A-B</button>
         <button id="btn-crop" class="toggle-btn ab-only" title="Crop the saved A-B clip — drag the box on the video">Crop</button>

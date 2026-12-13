@@ -15,6 +15,12 @@ const state = {
   panX: 50,
   panY: 50,
   zoomFillPrevNoUI: false,
+  // Free zoom/pan (Ctrl+wheel, drag, C resets): a transform on the <video> element.
+  // tx/ty are fractions of the element's own size (always <= 0, top-left origin), so the
+  // framing survives a window resize without any recomputation.
+  zoom: 1,
+  zoomTx: 0,
+  zoomTy: 0,
   uiHideTimer: null,
   playbackRate: 1,
   tempFile: null,           // path of current transcoded temp file
@@ -211,6 +217,7 @@ async function loadFile(filePath, forcePlay = false, fromNavigation = false) {
   // Crop rect is resolution/framing-specific — start every new video fresh.
   state.crop = defaultCrop();
   if (state.cropActive) exitCrop();
+  resetZoomPan();
 
   // Restore or reset section positions for the incoming video
   if (state.sectionLoop) {
@@ -230,6 +237,8 @@ async function loadFile(filePath, forcePlay = false, fromNavigation = false) {
   video.load();
   video.playbackRate = state.playbackRate;
   video.defaultPlaybackRate = state.playbackRate;
+  resetFine();
+  startFrameProbe(filePath, sequence);
 
   // Only now is the old temp file unreferenced — deleting it while <video> still had it
   // open just failed silently on Windows and leaked the file into %TEMP%.
@@ -516,6 +525,7 @@ function updateSectionMarkers() {
   sectionMarkerEnd.style.left   = endPct.toFixed(3)   + '%';
   sectionRegion.style.left      = startPct.toFixed(3) + '%';
   sectionRegion.style.width     = (endPct - startPct).toFixed(3) + '%';
+  scheduleFineDraw();   // the precision ruler shades the same section
 }
 
 function enableSectionLoop() {
@@ -568,7 +578,15 @@ function getContentRect() {
   const scale = Math.min(cw / vw, ch / vh);
   const w = vw * scale;
   const h = vh * scale;
-  return { left: (cw - w) / 2, top: (ch - h) / 2, width: w, height: h };
+  // The free zoom transforms the element (top-left origin), so the picture on screen is
+  // the letterboxed rect scaled by z and shifted by (tx, ty) of the container size.
+  const z = state.zoom;
+  return {
+    left: ((cw - w) / 2) * z + state.zoomTx * cw,
+    top: ((ch - h) / 2) * z + state.zoomTy * ch,
+    width: w * z,
+    height: h * z,
+  };
 }
 
 function positionCropBox() {
@@ -765,6 +783,56 @@ function toggleZoomFill() {
 }
 
 // ==============================
+// Free Zoom / Pan (Ctrl+wheel, drag, C)
+// ==============================
+const ZOOM_MAX = 20;
+
+// Keep the element covering the container: with a top-left origin and z >= 1 the shift
+// may range from (1 - z) to 0 of the element's size on each axis.
+function clampZoomPan() {
+  state.zoom = clamp(state.zoom, 1, ZOOM_MAX);
+  state.zoomTx = clamp(state.zoomTx, 1 - state.zoom, 0);
+  state.zoomTy = clamp(state.zoomTy, 1 - state.zoom, 0);
+}
+
+function applyZoomPan() {
+  clampZoomPan();
+  if (state.zoom === 1) {
+    video.style.transform = '';
+  } else {
+    // translate % resolves against the element's own (untransformed) box.
+    video.style.transform =
+      `translate(${(state.zoomTx * 100).toFixed(4)}%, ${(state.zoomTy * 100).toFixed(4)}%) ` +
+      `scale(${state.zoom.toFixed(4)})`;
+  }
+  document.body.classList.toggle('zoomed', state.zoom > 1);
+  updateCropOverlay();
+}
+
+// Zoom by `factor`, keeping the picture point under (clientX, clientY) fixed on screen.
+function zoomAt(factor, clientX, clientY) {
+  const rect = playerContainer.getBoundingClientRect();
+  if (rect.width === 0 || rect.height === 0) return;
+  const px = (clientX - rect.left) / rect.width;    // cursor, as a fraction of the box
+  const py = (clientY - rect.top) / rect.height;
+  const z0 = state.zoom;
+  const z1 = clamp(z0 * factor, 1, ZOOM_MAX);
+  if (z1 === z0) return;
+  // The element point under the cursor is (p - t) / z; keep it under the cursor at z1.
+  state.zoomTx = px - (px - state.zoomTx) * (z1 / z0);
+  state.zoomTy = py - (py - state.zoomTy) * (z1 / z0);
+  state.zoom = z1;
+  applyZoomPan();
+}
+
+function resetZoomPan() {
+  state.zoom = 1;
+  state.zoomTx = 0;
+  state.zoomTy = 0;
+  applyZoomPan();
+}
+
+// ==============================
 // Time Formatting
 // ==============================
 // `scale` is the length of the material being timed. Under ten seconds the readout gains
@@ -876,6 +944,7 @@ function measureFrames() {
       if (delta > 1 / 240 && delta < 1) frameDuration = delta;
     }
     lastFrameMediaTime = t;
+    onFinePresented(t);
     measureFrames();
   });
 }
@@ -897,6 +966,666 @@ function stepFrame(direction) {
   const max = span === null ? Infinity : state.timeOrigin + span;
   const next = video.currentTime + direction * frameDuration;
   video.currentTime = clamp(next, state.timeOrigin, max);
+}
+
+// ==============================
+// Precision Seek — the second seek layer
+// ==============================
+// The main seekbar, ←/→ and `,`/`.` are the general-use layer and are untouched. This
+// layer sits beside them for finding one specific frame:
+//
+//   - a frame ruler in the control strip just above the main bar (never over the video),
+//     centred on the frame on screen. Its row stays reserved while the Frame toggle is
+//     on, but it shows only while paused or while the main bar is dragged (never during
+//     plain playback),
+//     so a coarse drag lands you somewhere and the ruler is already showing you the
+//     neighbouring frames to finish with. Frame button / P turns it off entirely;
+//   - Shift+←/→ = exactly one frame (Ctrl+Shift = 10), next to the plain-arrow coarse seek;
+//   - a frame/time readout that doubles as a go-to box (click it, or G).
+//
+// Why `,`/`.` are not enough: they add a *measured* frame duration to currentTime and hope.
+// That has nothing to say about which frame is on screen, so a seek that lands a hair
+// short of a frame boundary repeats a frame, and the duration is 1/30 s until the video
+// has played. This layer works in frame numbers instead:
+//
+//   - With ffprobe, every frame's real presentation time is known (`probe_frames`), so
+//     frame N is a table lookup, keyframes are known, and variable-rate recordings index
+//     correctly. Without it, a grid from the nominal (or measured) rate stands in, and
+//     the readout says it is approximate.
+//   - A seek aims a quarter of the way into the frame's display interval, never at its
+//     edge, so rounding cannot tip it into the neighbour.
+//   - Each landing is checked against the frame the compositor actually presented
+//     (requestVideoFrameCallback's mediaTime); a miss is re-aimed at mid-frame once.
+//   - The table is in ffprobe's timeline. It is lined up with the element's from the
+//     first frame presented, and each later frame confirms the line-up; if frames stop
+//     matching, the table is dropped rather than trusted.
+const fineRow      = document.getElementById('fine-row');
+const fineReadout  = document.getElementById('fine-readout');
+const fineFrameEl  = document.getElementById('fine-frame');
+const fineTimeEl   = document.getElementById('fine-time');
+const fineGoto     = document.getElementById('fine-goto');
+const fineWrap     = document.getElementById('fine-wrap');
+const fineCanvas   = document.getElementById('fine-canvas');
+const fineRateEl   = document.getElementById('fine-rate');
+
+const FINE_MATCH_TOLERANCE = 0.0015;  // s — a presented frame "is" a table entry within this
+const FINE_EDGE_ZONE = 28;            // px at each end of the ruler that auto-scrolls a drag
+const FINE_MIN_PPF = 2;
+const FINE_MAX_PPF = 40;
+
+const fine = {
+  pts: null,            // Float64Array: every frame's start, ffprobe timeline, ascending
+  keyframes: null,      // Uint8Array: 1 where pts[i] is a keyframe
+  vfr: false,
+  nominalFps: null,
+  avgFps: null,
+  probing: false,
+  offset: 0,            // element time − ffprobe time
+  calibrated: false,
+  mismatches: 0,
+  firstPresented: null, // mediaTime of the first frame shown for this media
+  presented: null,      // mediaTime of the frame on screen now
+  target: null,         // frame the layer is heading to, until a presented frame confirms it
+  queued: false,        // a newer target arrived mid-seek; issue it on `seeked`
+  retried: false,
+  lastIssued: null,     // the currentTime this layer last asked for
+  drag: null,           // { viewCenter, x } while the pointer holds the ruler
+  hover: null,
+  ppf: clamp(Number(localStorage.getItem('fineSeek.ppf')) || 10, FINE_MIN_PPF, FINE_MAX_PPF),
+};
+
+function resetFine() {
+  fine.pts = null;
+  fine.keyframes = null;
+  fine.vfr = false;
+  fine.nominalFps = null;
+  fine.avgFps = null;
+  fine.probing = false;
+  fine.offset = 0;
+  fine.calibrated = false;
+  fine.mismatches = 0;
+  fine.firstPresented = null;
+  fine.presented = null;
+  fine.target = null;
+  fine.queued = false;
+  fine.retried = false;
+  fine.lastIssued = null;
+  fine.drag = null;
+  scheduleFineDraw();
+}
+
+// ---- Frame model ----
+function fineHasTable() {
+  return fine.pts !== null && fine.calibrated;
+}
+
+function gridFrameDuration() {
+  return fine.nominalFps ? 1 / fine.nominalFps : frameDuration;
+}
+
+function gridAnchor() {
+  return fine.firstPresented ?? state.timeOrigin;
+}
+
+function fineFrameCount() {
+  if (fineHasTable()) return fine.pts.length;
+  const span = playableDuration();
+  if (span === null) return Infinity;
+  return Math.max(1, Math.round(span / gridFrameDuration()));
+}
+
+function frameStart(index) {
+  if (fineHasTable()) return fine.pts[index] + fine.offset;
+  return gridAnchor() + index * gridFrameDuration();
+}
+
+function frameLength(index) {
+  if (fineHasTable()) {
+    const pts = fine.pts;
+    if (index + 1 < pts.length) return pts[index + 1] - pts[index];
+    return pts.length > 1 ? pts[pts.length - 1] - pts[pts.length - 2] : gridFrameDuration();
+  }
+  return gridFrameDuration();
+}
+
+// The frame on screen at element time t: the last frame starting at or before it.
+function frameAt(t) {
+  if (fineHasTable()) {
+    const pts = fine.pts;
+    const local = t - fine.offset + FINE_MATCH_TOLERANCE / 3;
+    let lo = 0;
+    let hi = pts.length - 1;
+    if (local < pts[0]) return 0;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (pts[mid] <= local) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+  }
+  // The small bias absorbs float error on a time that sits exactly on a frame boundary.
+  return Math.max(0, Math.floor((t - gridAnchor()) / gridFrameDuration() + 0.01));
+}
+
+function nearestTableIndex(local) {
+  const pts = fine.pts;
+  let lo = 0;
+  let hi = pts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (pts[mid] < local) lo = mid + 1; else hi = mid;
+  }
+  if (lo > 0 && Math.abs(pts[lo - 1] - local) < Math.abs(pts[lo] - local)) lo -= 1;
+  return lo;
+}
+
+// Where to put currentTime to show `index`: inside the frame, clear of both edges.
+function seekTimeFor(index) {
+  return frameStart(index) + frameLength(index) * (fine.retried ? 0.5 : 0.25);
+}
+
+function currentFrame() {
+  if (fine.target !== null) return fine.target;
+  // While the main seekbar is held, the ruler shows where the thumb points, not the
+  // frame playback has since moved on to — otherwise during playback it is a moving
+  // timeline instead of a readout of the seek.
+  if (isScrubbing && scrubTime !== null) return frameAt(scrubTime);
+  // The presented frame is the truth while it is current; after a seek it is stale
+  // until the next frame is shown, and currentTime is the better guess meanwhile.
+  const presented = fine.presented;
+  const t = presented !== null && !video.seeking && Math.abs(presented - video.currentTime) < 0.5
+    ? presented
+    : video.currentTime;
+  return frameAt(t);
+}
+
+// ---- Calibration against what the element actually shows ----
+function calibrateFrameTable() {
+  if (!fine.pts || fine.calibrated || fine.firstPresented === null) return;
+  const m = fine.firstPresented;
+  const near = nearestTableIndex(m);
+  // Usually the timelines agree. When they do not (a stream with late timestamps, an
+  // edit list one side applies and the other does not), the first frame shown is the
+  // table's first frame.
+  fine.offset = Math.abs(fine.pts[near] - m) < FINE_MATCH_TOLERANCE ? 0 : m - fine.pts[0];
+  fine.calibrated = true;
+  fine.mismatches = 0;
+}
+
+function confirmFrameTable(m) {
+  if (!fineHasTable()) return;
+  const local = m - fine.offset;
+  const near = nearestTableIndex(local);
+  if (Math.abs(fine.pts[near] - local) < FINE_MATCH_TOLERANCE) {
+    fine.mismatches = 0;
+    return;
+  }
+  fine.mismatches += 1;
+  if (fine.mismatches >= 3) {
+    console.warn('[video-player] frame table does not match presented frames; using a rate grid');
+    fine.pts = null;
+    fine.keyframes = null;
+    fine.vfr = false;
+  }
+}
+
+// Called for every frame the compositor presents (from measureFrames).
+function onFinePresented(mediaTime) {
+  fine.presented = mediaTime;
+  if (fine.firstPresented === null) {
+    fine.firstPresented = mediaTime;
+    calibrateFrameTable();
+  } else {
+    confirmFrameTable(mediaTime);
+  }
+  if (fine.target !== null && !fine.queued && !video.seeking) {
+    const landed = frameAt(mediaTime);
+    if (landed === fine.target) {
+      fine.target = null;
+    } else if (!fine.retried) {
+      fine.retried = true;
+      issueFineSeek();
+    } else {
+      fine.target = null;   // accept where it settled; the readout shows the real frame
+    }
+  }
+  scheduleFineDraw();
+}
+
+// ---- Seeking ----
+function fineBounds() {
+  let lo = 0;
+  let hi = fineFrameCount() - 1;
+  // Respect the A-B section the way the coarse controls do — and stay strictly inside
+  // its end, or the section-loop handler would yank the position back to A.
+  if (state.sectionLoop && isFinite(video.duration) && state.sectionEnd > state.sectionStart) {
+    lo = Math.max(lo, frameAt(state.sectionStart));
+    hi = Math.min(hi, frameAt(state.sectionEnd));
+    while (hi > lo && seekTimeFor(hi) >= state.sectionEnd) hi -= 1;
+  }
+  return { lo, hi };
+}
+
+function issueFineSeek() {
+  fine.queued = false;
+  fine.lastIssued = seekTimeFor(fine.target);
+  video.currentTime = fine.lastIssued;
+}
+
+function fineGoToFrame(index) {
+  if (!video.src || video.readyState < HTMLMediaElement.HAVE_METADATA) return;
+  const { lo, hi } = fineBounds();
+  const next = clamp(Math.round(index), lo, Math.max(lo, hi));
+  if (!video.paused) video.pause();
+  if (next === fine.target) return;
+  fine.target = next;
+  fine.retried = false;
+  // Holding a key or dragging fires faster than the decoder seeks; only the newest
+  // target is worth issuing, once the seek in flight has landed.
+  if (video.seeking) fine.queued = true; else issueFineSeek();
+  scheduleFineDraw();
+}
+
+function fineStep(delta) {
+  fineGoToFrame((fine.target ?? currentFrame()) + delta);
+}
+
+// A seek this layer did not ask for (seekbar, arrows, `,`/`.`, A-B loop) ends its claim.
+video.addEventListener('seeking', () => {
+  if (fine.lastIssued === null || Math.abs(video.currentTime - fine.lastIssued) > 1e-6) {
+    fine.target = null;
+    fine.queued = false;
+  }
+  scheduleFineDraw();
+});
+video.addEventListener('seeked', () => {
+  if (fine.queued && fine.target !== null) issueFineSeek();
+  scheduleFineDraw();
+});
+video.addEventListener('play', () => { fine.target = null; fine.queued = false; });
+video.addEventListener('timeupdate', scheduleFineDraw);
+
+// ---- Frame table from ffprobe ----
+function detectVariableRate(pts) {
+  const n = Math.min(pts.length - 1, 5000);
+  if (n < 3) return false;
+  const gaps = new Float64Array(n);
+  for (let i = 0; i < n; i++) gaps[i] = pts[i + 1] - pts[i];
+  const sorted = Float64Array.from(gaps).sort();
+  const median = sorted[n >> 1];
+  let off = 0;
+  for (let i = 0; i < n; i++) if (Math.abs(gaps[i] - median) > median * 0.25) off++;
+  return off / n > 0.02;
+}
+
+async function startFrameProbe(filePath, sequence) {
+  fine.probing = true;
+  scheduleFineDraw();
+  let table = null;
+  try {
+    table = await window.videoAPI.probeFrames(filePath);
+  } catch (err) {
+    table = { error: String(err) };
+  }
+  if (sequence !== loadSequence) return;   // a newer file owns the layer now
+  fine.probing = false;
+  if (table && !table.cancelled) {
+    fine.nominalFps = table.nominalFps ?? null;
+    fine.avgFps = table.avgFps ?? null;
+    if (Array.isArray(table.pts) && table.pts.length > 1) {
+      fine.pts = Float64Array.from(table.pts);
+      fine.keyframes = new Uint8Array(fine.pts.length);
+      for (const k of table.keyframes || []) if (k < fine.keyframes.length) fine.keyframes[k] = 1;
+      fine.vfr = detectVariableRate(fine.pts);
+      fine.calibrated = false;
+      calibrateFrameTable();
+    }
+    if (table.error) console.warn('[video-player] frame probe:', table.error);
+  }
+  scheduleFineDraw();
+}
+
+// ---- Readout ----
+function formatPreciseTime(secs) {
+  if (!isFinite(secs)) return '--:--.---';
+  if (secs < 0) secs = 0;
+  const totalMs = Math.round(secs * 1000);
+  const h = Math.floor(totalMs / 3600000);
+  const m = Math.floor((totalMs % 3600000) / 60000);
+  const s = Math.floor((totalMs % 60000) / 1000);
+  const ms = totalMs % 1000;
+  const tail = `${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${tail}` : `${m}:${tail}`;
+}
+
+function formatFps(fps) {
+  return Number(fps.toFixed(fps < 10 ? 2 : 3)).toString();
+}
+
+function updateFineReadout() {
+  const exact = fineHasTable();
+  const frame = currentFrame();
+  const count = fineFrameCount();
+  fineFrameEl.textContent = (exact ? 'F ' : 'F ~') + frame;
+  fineTimeEl.textContent = formatPreciseTime(frameStart(frame) - state.timeOrigin);
+  fineReadout.title =
+    `Frame ${frame}${isFinite(count) ? ' of ' + count : ''} (counted from 0)` +
+    (exact ? '' : ' — approximate: no frame table for this file') +
+    '\nClick or press G to jump to a frame (123), a step (+10 / -10) or a time (1:23.456, 83.5s)';
+
+  let rate;
+  let rateTitle;
+  if (fine.probing && !exact) {
+    rate = '…';
+    rateTitle = 'Reading frame timestamps…';
+  } else if (exact) {
+    const span = fine.pts[fine.pts.length - 1] - fine.pts[0];
+    const fps = fine.avgFps ?? (span > 0 ? (fine.pts.length - 1) / span : null);
+    rate = fine.vfr ? 'VFR' : (fps ? formatFps(fps) + ' fps' : '');
+    rateTitle = fine.vfr
+      ? `Variable frame rate${fps ? ' (avg ' + formatFps(fps) + ' fps)' : ''} — every frame is indexed exactly`
+      : 'Frame-exact: every frame timestamp is known';
+  } else if (fine.nominalFps) {
+    rate = '~' + formatFps(fine.nominalFps) + ' fps';
+    rateTitle = 'Frame positions estimated from the nominal rate';
+  } else {
+    rate = '~' + formatFps(1 / frameDuration) + ' fps';
+    rateTitle = 'Frame rate measured during playback (ffprobe not available)';
+  }
+  fineRateEl.textContent = rate;
+  fineRateEl.title = rateTitle;
+}
+
+// ---- Ruler ----
+let fineDrawPending = false;
+function scheduleFineDraw() {
+  if (fineDrawPending) return;
+  fineDrawPending = true;
+  requestAnimationFrame(() => {
+    fineDrawPending = false;
+    if (!video.src || !document.body.classList.contains('fine-show')) return;
+    updateFineReadout();
+    drawFineRuler();
+  });
+}
+
+const NICE_STEPS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
+function niceStep(minPixels) {
+  return NICE_STEPS.find((step) => step * fine.ppf >= minPixels) ?? NICE_STEPS[NICE_STEPS.length - 1];
+}
+
+function rulerCenter() {
+  return fine.drag ? fine.drag.viewCenter : currentFrame();
+}
+
+function frameUnderX(x) {
+  return Math.round(rulerCenter() + (x - fineWrap.clientWidth / 2) / fine.ppf);
+}
+
+function drawFineRuler() {
+  const w = fineWrap.clientWidth;
+  const h = fineWrap.clientHeight;
+  if (!w || !h) return;
+  const dpr = window.devicePixelRatio || 1;
+  if (fineCanvas.width !== Math.round(w * dpr) || fineCanvas.height !== Math.round(h * dpr)) {
+    fineCanvas.width = Math.round(w * dpr);
+    fineCanvas.height = Math.round(h * dpr);
+  }
+  const ctx = fineCanvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const ppf = fine.ppf;
+  const count = fineFrameCount();
+  const current = currentFrame();
+  const center = rulerCenter();
+  const cx = w / 2;
+  const xOf = (frame) => cx + (frame - center) * ppf;
+  const reach = Math.ceil(cx / ppf) + 2;
+  const first = Math.max(0, Math.floor(center - reach));
+  const last = Math.min(count - 1, Math.ceil(center + reach));
+
+  // Media extent: outside it the ruler stays dark, so the ends of the video are visible.
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
+  ctx.fillRect(xOf(0) - ppf / 2, 0, (Math.min(count - 1, last + reach) + 1) * ppf + 1, h);
+
+  if (state.sectionLoop && state.sectionEnd > state.sectionStart) {
+    const a = frameAt(state.sectionStart);
+    const b = frameAt(state.sectionEnd);
+    ctx.fillStyle = 'rgba(0, 120, 212, 0.16)';
+    ctx.fillRect(xOf(a) - ppf / 2, 0, (b - a + 1) * ppf, h);
+  }
+
+  const minor = niceStep(5);
+  const label = niceStep(64);
+  ctx.font = '9px "Segoe UI Variable", "Segoe UI", system-ui, sans-serif';
+  ctx.textBaseline = 'top';
+  for (let f = first; f <= last; f++) {
+    const x = Math.round(xOf(f)) + 0.5;
+    if (f % minor === 0) {
+      const major = f % label === 0;
+      ctx.fillStyle = major ? 'rgba(255, 255, 255, 0.55)' : 'rgba(255, 255, 255, 0.22)';
+      const tick = major ? 8 : 4;
+      ctx.fillRect(x - 0.5, h - tick, 1, tick);
+      if (major) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
+        ctx.fillText(String(f), x + 3, 2);
+      }
+    }
+    if (fine.keyframes && fineHasTable() && fine.keyframes[f]) {
+      ctx.fillStyle = '#e0a030';
+      ctx.fillRect(x - 1, h - 3, 2, 3);
+      if (ppf >= 6) ctx.fillRect(x - 1, 0, 2, 2);
+    }
+  }
+
+  if (fine.hover !== null && fine.hover >= 0 && fine.hover < count && !fine.drag) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.10)';
+    ctx.fillRect(xOf(fine.hover) - ppf / 2, 0, ppf, h);
+  }
+
+  // The frame on screen: a filled cell plus a bright centre line that reads even at a
+  // 2-pixel zoom.
+  const xc = xOf(current);
+  ctx.fillStyle = 'rgba(0, 120, 212, 0.45)';
+  ctx.fillRect(xc - ppf / 2, 0, Math.max(ppf, 2), h);
+  ctx.fillStyle = '#4aa8ff';
+  ctx.fillRect(Math.round(xc) - 1, 0, 2, h);
+}
+
+// Drag picks the frame under the pointer, the same direction as the main bar. The ruler
+// holds still under the pointer while dragging and scrolls only from its ends, so a
+// frame you are aiming at does not slide away; it recentres on release.
+function finePointerX(e) {
+  return e.clientX - fineWrap.getBoundingClientRect().left;
+}
+
+// Edge scroll runs in FRAMES PER SECOND of wall time, never per animation frame (that made
+// it refresh-rate dependent) and never by how far past the ruler the pointer has gone
+// (pointer capture lets that grow without limit). Depth into the zone picks a speed from
+// a near-frame-by-frame crawl up to a hard cap; pulling further out changes nothing. The
+// picked frame is always one that is VISIBLE on the ruler, so moving back inside drops
+// straight into exact frame picking with no jump.
+const FINE_EDGE_OUTSIDE = 48;      // px beyond the ruler's end where the top speed is reached
+const FINE_EDGE_MIN_FPS = 3;       // frames/s at the inner edge of the zone
+const FINE_EDGE_MAX_FPS = 32;      // frames/s cap
+
+function fineDragX(x) {
+  return clamp(x, 0, Math.max(0, fineWrap.clientWidth - 1));
+}
+
+function fineEdgeSpeed(x, w) {
+  let depth = 0;   // 0 at the zone's inner edge, 1 at FINE_EDGE_OUTSIDE past the end
+  let dir = 0;
+  const span = FINE_EDGE_ZONE + FINE_EDGE_OUTSIDE;
+  if (x < FINE_EDGE_ZONE) { dir = -1; depth = (FINE_EDGE_ZONE - x) / span; }
+  else if (x > w - FINE_EDGE_ZONE) { dir = 1; depth = (x - (w - FINE_EDGE_ZONE)) / span; }
+  if (!dir) return 0;
+  depth = clamp(depth, 0, 1);
+  return dir * (FINE_EDGE_MIN_FPS + (FINE_EDGE_MAX_FPS - FINE_EDGE_MIN_FPS) * depth * depth);
+}
+
+function fineEdgeScroll(now) {
+  const drag = fine.drag;
+  if (!drag) return;
+  const dt = drag.lastTick === null ? 0 : Math.min(0.05, (now - drag.lastTick) / 1000);
+  drag.lastTick = now;
+  const speed = fineEdgeSpeed(drag.x, fineWrap.clientWidth);
+  if (speed !== 0 && dt > 0) {
+    const { lo, hi } = fineBounds();
+    drag.viewCenter = clamp(drag.viewCenter + speed * dt, lo, Math.max(lo, hi));
+    fineGoToFrame(frameUnderX(fineDragX(drag.x)));
+    scheduleFineDraw();
+  }
+  drag.raf = requestAnimationFrame(fineEdgeScroll);
+}
+
+fineWrap.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || !video.src) return;
+  e.preventDefault();
+  fineWrap.setPointerCapture(e.pointerId);
+  fine.drag = { viewCenter: currentFrame(), x: finePointerX(e), raf: null, lastTick: null };
+  fineGoToFrame(frameUnderX(fineDragX(fine.drag.x)));
+  fine.drag.raf = requestAnimationFrame(fineEdgeScroll);
+});
+
+fineWrap.addEventListener('pointermove', (e) => {
+  const x = finePointerX(e);
+  if (fine.drag) {
+    fine.drag.x = x;
+    fineGoToFrame(frameUnderX(fineDragX(x)));
+  } else {
+    fine.hover = frameUnderX(x);
+  }
+  scheduleFineDraw();
+});
+
+function endFineDrag() {
+  if (!fine.drag) return;
+  cancelAnimationFrame(fine.drag.raf);
+  fine.drag = null;
+  scheduleFineDraw();
+}
+fineWrap.addEventListener('pointerup', endFineDrag);
+fineWrap.addEventListener('pointercancel', endFineDrag);
+fineWrap.addEventListener('lostpointercapture', endFineDrag);
+fineWrap.addEventListener('pointerleave', () => { fine.hover = null; scheduleFineDraw(); });
+
+fineWrap.addEventListener('wheel', (e) => {
+  e.preventDefault();   // also keeps Ctrl+wheel from zooming the whole webview
+  if (!video.src) return;
+  if (e.ctrlKey) {
+    fine.ppf = clamp(fine.ppf * (e.deltaY < 0 ? 1.25 : 0.8), FINE_MIN_PPF, FINE_MAX_PPF);
+    localStorage.setItem('fineSeek.ppf', fine.ppf.toFixed(2));
+    scheduleFineDraw();
+    return;
+  }
+  // Shift+wheel arrives as horizontal scroll on Windows, hence deltaX.
+  const dir = Math.sign(e.deltaY || e.deltaX);
+  if (dir) fineStep(dir * (e.shiftKey ? 10 : 1));
+}, { passive: false });
+
+new ResizeObserver(scheduleFineDraw).observe(fineWrap);
+
+// ---- Go to frame / time ----
+function parseFineTarget(text) {
+  const s = text.trim().toLowerCase().replace(/,/g, '.');
+  if (!s) return null;
+  let m;
+  if ((m = s.match(/^([+-])\s*(\d+)$/))) {
+    const base = fine.target ?? currentFrame();
+    return base + (m[1] === '-' ? -1 : 1) * Number(m[2]);
+  }
+  if ((m = s.match(/^f?\s*(\d+)$/))) return Number(m[1]);
+  let seconds = null;
+  if ((m = s.match(/^(\d+(?:\.\d+)?)\s*s$/))) {
+    seconds = Number(m[1]);
+  } else if ((m = s.match(/^(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:\.\d+)?)$/))) {
+    seconds = Number(m[1] || 0) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+  }
+  return seconds === null ? null : frameAt(state.timeOrigin + seconds);
+}
+
+function openFineGoto() {
+  if (!video.src) return;
+  // Going to a frame is a paused activity, and pausing is what brings the bar up.
+  if (!video.paused) video.pause();
+  setFineVisible(true);
+  fineReadout.classList.add('editing');
+  fineReadout.classList.remove('invalid');
+  fineGoto.value = '';
+  fineGoto.focus();
+}
+
+function closeFineGoto() {
+  fineReadout.classList.remove('editing', 'invalid');
+  if (document.activeElement === fineGoto) fineGoto.blur();
+}
+
+fineReadout.addEventListener('mousedown', (e) => {
+  if (e.target === fineGoto) return;
+  e.preventDefault();
+  openFineGoto();
+});
+
+fineGoto.addEventListener('keydown', (e) => {
+  e.stopPropagation();
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    closeFineGoto();
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const frame = parseFineTarget(fineGoto.value);
+    if (frame === null) {
+      fineReadout.classList.add('invalid');
+      return;
+    }
+    closeFineGoto();
+    fineGoToFrame(frame);
+  }
+});
+fineGoto.addEventListener('input', () => fineReadout.classList.remove('invalid'));
+fineGoto.addEventListener('blur', () => fineReadout.classList.remove('editing', 'invalid'));
+
+// ---- Show / hide (P) ----
+// ---- When the bar is on screen ----
+// Two switches. `fine-hidden` is the user's on/off (Frame button, P — remembered).
+// `fine-show` is moment to moment: while the video plays only the main seekbar is shown,
+// and the precision bar comes up when playback pauses — including the pause a frame step
+// or go-to causes — or while the main seekbar is being dragged, so a coarse drag can be
+// read off in frames as it happens.
+const btnFineSeek = document.getElementById('btn-fine-seek');
+
+function updateFineVisibility() {
+  const show = !!video.src &&
+    !document.body.classList.contains('fine-hidden') &&
+    (video.paused || isScrubbing);
+  if (document.body.classList.contains('fine-show') === show) return;
+  document.body.classList.toggle('fine-show', show);
+  if (show) scheduleFineDraw();
+  else fine.hover = null;
+}
+
+function setFineVisible(visible) {
+  document.body.classList.toggle('fine-hidden', !visible);
+  btnFineSeek.classList.toggle('active', visible);
+  localStorage.setItem('fineSeek.visible', visible ? '1' : '0');
+  updateFineVisibility();
+}
+
+function toggleFineVisible() {
+  setFineVisible(document.body.classList.contains('fine-hidden'));
+}
+
+btnFineSeek.addEventListener('click', toggleFineVisible);
+video.addEventListener('play', updateFineVisibility);
+video.addEventListener('pause', updateFineVisibility);
+video.addEventListener('emptied', updateFineVisibility);
+video.addEventListener('loadeddata', updateFineVisibility);
+
+{
+  const on = localStorage.getItem('fineSeek.visible') !== '0';
+  document.body.classList.toggle('fine-hidden', !on);
+  btnFineSeek.classList.toggle('active', on);
 }
 
 // ==============================
@@ -1008,7 +1737,7 @@ function updateSubtitleBtn() {
   btnSubtitles.classList.toggle('has-subtitles', available);
   btnSubtitles.classList.toggle('active', state.subtitlesOn);
   btnSubtitles.title = available
-    ? (state.subtitlesOn ? 'Hide subtitles (C)' : 'Show subtitles (C)')
+    ? (state.subtitlesOn ? 'Hide subtitles (S)' : 'Show subtitles (S)')
     : 'No subtitle file found beside this video';
 }
 
@@ -1188,6 +1917,10 @@ async function startTranscode() {
     video.src = fileUrl;
     video.load();
     video.playbackRate = state.playbackRate;
+    // The transcode is what plays now, and its frames are not the source's (a re-encode
+    // to MP4 can drop or duplicate frames), so the frame table is read again from it.
+    resetFine();
+    startFrameProbe(result.outputPath, sequence);
     playVideoWhenReady(sequence);
   } else {
     filenameDisplay.textContent = '\u26A0 Transcode failed: ' + (result.error || 'unknown error');
@@ -1212,7 +1945,7 @@ video.addEventListener('ratechange', () => {
 let videoPointerDownAt = 0;
 video.addEventListener('pointerdown', () => { videoPointerDownAt = Date.now(); });
 video.addEventListener('click', () => {
-  if (state.zoomFill && panMoved) return;
+  if ((state.zoomFill || state.zoom > 1) && panMoved) return;
   if (Date.now() - videoPointerDownAt <= 300) togglePlayPause();
 });
 
@@ -1221,8 +1954,13 @@ video.addEventListener('click', () => {
 // Seekbar
 // ==============================
 let isScrubbing = false;
+let scrubTime = null;   // the seek the drag last asked for; what the precision ruler shows
 
-seekbar.addEventListener('mousedown', () => { isScrubbing = true; });
+seekbar.addEventListener('mousedown', () => {
+  isScrubbing = true;
+  scrubTime = null;
+  updateFineVisibility();
+});
 
 seekbar.addEventListener('input', () => {
   let t = timeAtFraction(seekbar.value / 10000);
@@ -1231,11 +1969,17 @@ seekbar.addEventListener('input', () => {
     t = Math.max(state.sectionStart, Math.min(state.sectionEnd, t));
   }
   video.currentTime = t;
+  if (isScrubbing) {
+    scrubTime = t;
+    scheduleFineDraw();
+  }
 });
 
 document.addEventListener('mouseup', () => {
   if (!isScrubbing) return;
   isScrubbing = false;
+  scrubTime = null;
+  updateFineVisibility();    // a drag during playback lets the precision bar go again
   updateTimelineDisplay();   // resync to wherever the seek actually landed
 });
 
@@ -1312,12 +2056,18 @@ let panMoved = false;
 let panLastX = 0;
 let panLastY = 0;
 
+let panStartX = 0;
+let panStartY = 0;
+
+// Drag pans whenever there is something to pan: the free zoom (any mode) or zoom-to-fill.
 playerContainer.addEventListener('mousedown', (e) => {
-  if (!state.zoomFill || e.button !== 0) return;
+  if (e.button !== 0 || !state.filePath) return;
+  if (!state.zoomFill && state.zoom <= 1) return;
+  e.preventDefault();   // no text/image selection while dragging
   isPanning = true;
   panMoved = false;
-  panLastX = e.clientX;
-  panLastY = e.clientY;
+  panLastX = panStartX = e.clientX;
+  panLastY = panStartY = e.clientY;
   document.body.classList.add('panning');
 });
 
@@ -1327,9 +2077,20 @@ document.addEventListener('mousemove', (e) => {
   const dy = e.clientY - panLastY;
   panLastX = e.clientX;
   panLastY = e.clientY;
-  if (Math.abs(dx) > 0 || Math.abs(dy) > 0) panMoved = true;
+  // A few pixels of hand jitter is still a click (play/pause), not a pan.
+  if (Math.abs(e.clientX - panStartX) + Math.abs(e.clientY - panStartY) > 3) panMoved = true;
 
   const rect = playerContainer.getBoundingClientRect();
+
+  // Free zoom: the picture follows the mouse 1:1 (translate is in container fractions).
+  if (state.zoom > 1) {
+    if (rect.width === 0 || rect.height === 0) return;
+    state.zoomTx += dx / rect.width;
+    state.zoomTy += dy / rect.height;
+    applyZoomPan();
+    return;
+  }
+
   const videoAspect = (video.videoWidth || 16) / (video.videoHeight || 9);
   const containerAspect = rect.width / rect.height;
 
@@ -1354,6 +2115,17 @@ document.addEventListener('mouseup', () => {
     document.body.classList.remove('panning');
   }
 });
+
+// Ctrl+wheel over the picture zooms toward the cursor. preventDefault (non-passive) also
+// stops the webview's own page zoom from taking the gesture.
+playerContainer.addEventListener('wheel', (e) => {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  if (!state.filePath) return;
+  // deltaMode 1 = lines (rare on Windows); normalise to roughly pixels.
+  const delta = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+  zoomAt(Math.exp(-delta * 0.0015), e.clientX, e.clientY);
+}, { passive: false });
 
 // ==============================
 // Button Click Handlers
@@ -1560,6 +2332,26 @@ document.addEventListener('keydown', async (e) => {
       break;
     }
 
+    // Precision layer: Shift+←/→ = exactly one frame, Ctrl+Shift = 10. Must precede the
+    // plain-arrow coarse seek below, which does not look at modifiers.
+    case e.shiftKey && !e.metaKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'): {
+      e.preventDefault();
+      fineStep((e.key === 'ArrowRight' ? 1 : -1) * (e.ctrlKey ? 10 : 1));
+      break;
+    }
+
+    case (e.key === 'g' || e.key === 'G') && !e.ctrlKey && !e.metaKey: {
+      e.preventDefault();
+      openFineGoto();
+      break;
+    }
+
+    case (e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.metaKey: {
+      e.preventDefault();
+      toggleFineVisible();
+      break;
+    }
+
     // Seek bounds are the time origin, not 0: on a stream whose timestamps start late,
     // clamping at 0 asks for a position the element cannot reach and it silently stays
     // put. Right-arrow no longer needs a finite duration either — seeking forward in a
@@ -1595,7 +2387,15 @@ document.addEventListener('keydown', async (e) => {
       break;
     }
 
+    // C = reset the free zoom/pan (and re-centre a zoom-to-fill pan).
     case (e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey: {
+      e.preventDefault();
+      resetZoomPan();
+      if (state.zoomFill) recenterPan();
+      break;
+    }
+
+    case (e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey: {
       e.preventDefault();
       toggleSubtitles();
       break;

@@ -393,6 +393,124 @@ body.zoom-fill #controls {
 }
 
 /* ==============================
+   Precision Seek (second seek layer)
+============================== */
+/* A row in the control strip directly above the main seekbar — never over the picture.
+   The row's space stays reserved whenever the Frame toggle is on, and only its contents
+   come and go: shown while paused or while the main bar is being dragged (body.fine-show,
+   set in renderer.js), invisible during playback. Collapsing the row instead would
+   resize the video on every play/pause. The Frame button / P turns it off altogether
+   (body.fine-hidden), which gives the space back; the keys keep working either way. */
+#fine-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 22px;
+  margin: 0 2px 8px;
+  opacity: 0;
+  visibility: hidden;       /* not display:none — keeps the space, and the canvas its size */
+  transition: opacity 120ms ease, visibility 0s linear 120ms;
+}
+
+body.fine-show #fine-row {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 100ms ease;
+}
+
+body:not(.has-video) #fine-row,
+body.fine-hidden #fine-row,
+body.no-ui #fine-row,
+body.zoom-fill #fine-row {
+  display: none;
+}
+
+#fine-readout {
+  position: relative;
+  flex-shrink: 0;
+  width: 168px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: text;
+}
+
+#fine-readout:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+#fine-frame {
+  color: var(--text);
+}
+
+#fine-time {
+  color: var(--text-muted);
+}
+
+#fine-goto {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  padding: 0 7px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: #141414;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+  display: none;
+}
+
+#fine-readout.editing #fine-goto {
+  display: block;
+}
+
+#fine-readout.invalid #fine-goto {
+  border-color: #d9534f;
+}
+
+#fine-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.035);
+  overflow: hidden;
+  cursor: ew-resize;
+}
+
+#fine-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+#fine-rate {
+  flex-shrink: 0;
+  min-width: 52px;
+  text-align: right;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media (max-width: 540px) {
+  #fine-readout { width: 92px; }
+  #fine-time, #fine-rate { display: none; }
+}
+
+/* ==============================
    Section Markers (A-B loop)
 ============================== */
 #section-markers {
@@ -807,6 +925,22 @@ body.zoom-fill.panning #video {
 }
 
 /* ==============================
+   Free Zoom / Pan (Ctrl+wheel, drag, C resets)
+   transform is set inline; origin must match the maths in renderer.js (top-left).
+============================== */
+#video {
+  transform-origin: 0 0;
+}
+
+body.zoomed #video {
+  cursor: grab;
+}
+
+body.zoomed.panning #video {
+  cursor: grabbing;
+}
+
+/* ==============================
    Fullscreen Adjustments
 ============================== */
 :-webkit-full-screen #titlebar {
@@ -860,6 +994,7 @@ video::cue {
 
 @media (max-width: 660px) {
   #control-bar #btn-auto-switch,
+  #control-bar #btn-fine-seek,
   #control-bar #btn-loop,
   #control-bar #btn-speed-down,
   #control-bar #btn-speed-up { display: none; }

@@ -105,6 +105,14 @@ struct AppState {
     last_maximized: Mutex<HashMap<String, bool>>,
     /// Last minimized state broadcast to each window. Touched only on the main thread.
     last_minimized: Mutex<HashMap<String, bool>>,
+    /// The running ffprobe frame-table probe of each window (see `probe_frames`).
+    frame_probes: Mutex<HashMap<String, FrameProbeJob>>,
+    frame_probe_counter: AtomicU64,
+}
+
+struct FrameProbeJob {
+    id: u64,
+    child: Child,
 }
 
 struct TranscodeJob {
@@ -433,6 +441,184 @@ fn parse_timestamp(value: &str) -> Option<f64> {
 fn parse_after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
     let start = text.find(marker)? + marker.len();
     text.get(start..)?.split_whitespace().next()
+}
+
+// ==============================
+// Frame table (precision seek)
+// ==============================
+// HTML5 media has no notion of frames: no frame rate, no frame count, no list of where
+// frames sit. The precision seek layer needs all three, so ffprobe reads the video
+// stream's packet timestamps — demux only, no decode (measured: 1,530 frames of a 219 MB
+// screen recording in 0.25 s). Packets arrive in decode order, so B-frame streams come
+// out shuffled; the table is sorted here. Packets ffprobe flags `D` (dropped by an edit
+// list) are never presented and are left out.
+
+/// More than this many frames (~18 h at 30 fps) and the table is not worth shipping to
+/// the page; it falls back to a rate-based grid.
+const MAX_FRAME_TABLE: usize = 2_000_000;
+
+#[derive(Serialize, Default, Debug)]
+#[serde(rename_all = "camelCase")]
+struct FrameTable {
+    /// Presentation time of every frame in seconds, ascending, in ffprobe's timeline.
+    pts: Vec<f64>,
+    /// Indices into `pts` of the keyframes.
+    keyframes: Vec<u32>,
+    /// The stream's nominal rate (`r_frame_rate`), when ffprobe reports a sane one.
+    nominal_fps: Option<f64>,
+    /// `avg_frame_rate`, which differs from the nominal rate on variable-rate material.
+    avg_fps: Option<f64>,
+    cancelled: bool,
+    error: Option<String>,
+}
+
+fn parse_rate(value: &str) -> Option<f64> {
+    let (num, den) = value.split_once('/').unwrap_or((value, "1"));
+    let num = num.trim().parse::<f64>().ok()?;
+    let den = den.trim().parse::<f64>().ok()?;
+    let rate = num / den;
+    // ffprobe reports 0/0 or absurd values (90000/1 for some timebases) when it does not know.
+    (rate.is_finite() && rate > 0.5 && rate <= 1000.0).then_some(rate)
+}
+
+/// Parses ffprobe's `-of compact` output: `packet|pts_time=…|flags=K__` and
+/// `stream|r_frame_rate=…|avg_frame_rate=…` lines, in any order.
+fn parse_frame_probe<I: Iterator<Item = String>>(lines: I) -> FrameTable {
+    let mut frames: Vec<(f64, bool)> = Vec::new();
+    let mut table = FrameTable::default();
+    let mut too_many = false;
+    for line in lines {
+        let mut fields = line.trim().split('|');
+        let section = fields.next().unwrap_or("");
+        let mut pts = None;
+        let mut flags = "";
+        for field in fields {
+            let Some((key, value)) = field.split_once('=') else { continue };
+            match key {
+                "pts_time" => pts = value.parse::<f64>().ok().filter(|t| t.is_finite()),
+                "flags" => flags = value,
+                "r_frame_rate" => table.nominal_fps = parse_rate(value),
+                "avg_frame_rate" => table.avg_fps = parse_rate(value),
+                _ => {}
+            }
+        }
+        if section != "packet" || too_many || flags.contains('D') {
+            continue;
+        }
+        if let Some(pts) = pts {
+            if frames.len() >= MAX_FRAME_TABLE {
+                too_many = true;
+                frames = Vec::new();
+                continue;
+            }
+            frames.push((pts, flags.contains('K')));
+        }
+    }
+    frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // A duplicated timestamp is not a second frame the element can ever show.
+    frames.dedup_by(|later, earlier| (later.0 - earlier.0).abs() < 1e-6);
+    for (index, (pts, key)) in frames.into_iter().enumerate() {
+        if key {
+            table.keyframes.push(index as u32);
+        }
+        table.pts.push(pts);
+    }
+    table
+}
+
+/// Stops `label`'s frame probe, if it has one.
+fn kill_frame_probe(state: &AppState, label: &str) {
+    let Ok(mut probes) = state.frame_probes.lock() else {
+        return;
+    };
+    if let Some(mut job) = probes.remove(label) {
+        let _ = job.child.kill();
+        let _ = job.child.wait();
+    }
+}
+
+/// Async + spawn_blocking for the same reason as `transcode_file`: a long file takes
+/// seconds to demux, and a sync command would hold every window's invoke queue meanwhile.
+/// A newer probe from the same window (the next file) kills this one.
+#[tauri::command]
+async fn probe_frames(app: AppHandle, window: WebviewWindow, file_path: String) -> FrameTable {
+    let label = window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || probe_frames_blocking(&app, &label, &file_path))
+        .await
+        .unwrap_or_else(|error| FrameTable {
+            error: Some(format!("Frame probe task failed: {error}")),
+            ..FrameTable::default()
+        })
+}
+
+fn probe_frames_blocking(app: &AppHandle, label: &str, file_path: &str) -> FrameTable {
+    let state = app.state::<AppState>();
+    kill_frame_probe(&state, label);
+    let id = state.frame_probe_counter.fetch_add(1, Ordering::Relaxed) + 1;
+
+    let mut command = Command::new("ffprobe");
+    command
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=r_frame_rate,avg_frame_rate:packet=pts_time,flags",
+            "-of",
+            "compact",
+            file_path,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    no_window(&mut command);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return FrameTable {
+                error: Some(format!("ffprobe unavailable: {error}")),
+                ..FrameTable::default()
+            }
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return FrameTable { error: Some("ffprobe gave no output".into()), ..FrameTable::default() };
+    };
+    match state.frame_probes.lock() {
+        Ok(mut probes) => {
+            probes.insert(label.to_string(), FrameProbeJob { id, child });
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return FrameTable { error: Some("Failed to lock probe state".into()), ..FrameTable::default() };
+        }
+    }
+
+    // Reads until ffprobe exits — or is killed by a newer probe, which closes the pipe.
+    let table = parse_frame_probe(BufReader::new(stdout).lines().map_while(Result::ok));
+
+    let still_ours = match state.frame_probes.lock() {
+        Ok(mut probes) => match probes.get(label) {
+            Some(job) if job.id == id => {
+                let mut job = probes.remove(label).expect("present");
+                drop(probes);
+                let _ = job.child.wait();
+                true
+            }
+            _ => false,
+        },
+        Err(_) => false,
+    };
+    if !still_ours {
+        return FrameTable { cancelled: true, ..FrameTable::default() };
+    }
+    if table.pts.is_empty() && table.nominal_fps.is_none() {
+        return FrameTable { error: Some("ffprobe found no video frames".into()), ..table };
+    }
+    table
 }
 
 #[tauri::command]
@@ -811,6 +997,7 @@ fn create_player_window(app: &AppHandle, file: Option<String>) -> Result<(), Str
 fn forget_window(app: &AppHandle, label: &str) {
     let state = app.state::<AppState>();
     kill_transcode(&state, label);
+    kill_frame_probe(&state, label);
     let paths = state
         .temp_files
         .lock()
@@ -1449,6 +1636,7 @@ pub fn run() {
             get_subtitles,
             mark_window_occupied,
             open_editor,
+            probe_frames,
             set_autoplay_switched,
             set_editor_path,
             transcode_file,

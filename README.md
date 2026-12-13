@@ -12,7 +12,20 @@ Minimalist desktop video player built with Tauri 2 and vanilla HTML/CSS/JS. Dark
 - Auto-transcode — unsupported codecs (e.g. HEVC, AV1) trigger an automatic ffmpeg re-encode to H.264
 - Playback speed control (0.25×–4×) with a drag-reset marker
 - Frame-by-frame stepping (`,` / `.`), with the frame duration measured from the stream
-- Sidecar subtitles — a `.srt` / `.vtt` beside the video (`Clip.srt`, `Clip.en.vtt`), toggled with `C`
+- **Precision seek** — a second, frame-exact seek layer just above the main seekbar
+  (the main bar, arrows and `,` / `.` are unchanged; this sits beside them). It shows
+  while paused or while the main seekbar is dragged — during playback only the main bar
+  is visible. The **Frame** button (or `P`) turns it off altogether:
+  - a frame ruler centred on the frame on screen — click or drag to pick a frame, hold
+    at either end to scroll, wheel = ±1 frame (Shift ×10), Ctrl+wheel zooms; keyframes
+    are marked in amber and the A-B section is shaded
+  - frame number + millisecond time readout; click it (or `G`) to jump to a frame
+    (`123`), a relative step (`+10` / `-10`) or a time (`1:23.456`, `83.5s`)
+  - every frame's real timestamp comes from `ffprobe`, so frame N is exact — including
+    variable-frame-rate recordings — and each landing is checked against the frame
+    actually presented. Without ffprobe it falls back to a rate grid and says `~`
+- Sidecar subtitles — a `.srt` / `.vtt` beside the video (`Clip.srt`, `Clip.en.vtt`), toggled with `S`
+- Zoom and pan — `Ctrl`+wheel zooms toward the cursor (up to 20×), drag to pan, `C` resets
 - Zoom-to-fill mode with mouse panning
 - Mute, volume, loop, autoplay settings
 - External editor integration (right-click the editor button to configure)
@@ -25,7 +38,7 @@ Minimalist desktop video player built with Tauri 2 and vanilla HTML/CSS/JS. Dark
 - [Rust](https://rustup.rs/) (stable)
 - [Node.js](https://nodejs.org/) 18+
 - [Tauri v2 prerequisites](https://tauri.app/start/prerequisites/) (WebView2 on Windows)
-- **Optional:** `ffmpeg` on PATH — required for transcoding and A-B section export
+- **Optional:** `ffmpeg` / `ffprobe` on PATH — required for transcoding and A-B section export; `ffprobe` makes precision seek frame-exact
 
 ## Development
 
@@ -43,7 +56,13 @@ npm run check      # syntax-check the JS files
 | `Space` | Play / Pause |
 | `←` / `→` | Seek ±5 s × speed (1.25 s at 0.25×, 10 s at 2×) |
 | `,` / `.` | Step one frame back / forward (pauses) |
-| `C` | Toggle subtitles (when a sidecar file exists) |
+| `Shift+←` / `Shift+→` | Precision: exactly one frame back / forward (pauses) |
+| `Ctrl+Shift+←` / `Ctrl+Shift+→` | Precision: 10 frames back / forward |
+| `G` | Precision: go to a frame or time |
+| `P` | Precision seek bar on / off — same as the Frame button (remembered) |
+| `S` | Toggle subtitles (when a sidecar file exists) |
+| `Ctrl`+wheel / drag | Zoom toward the cursor / pan while zoomed |
+| `C` | Reset zoom and pan |
 | `↑` / `↓` | Volume ±10% |
 | `Ctrl+↑` / `Ctrl+↓` | Speed ±0.25× (snaps to 0.25× steps) |
 | `[` / `]` | Speed −/+ 0.05× |

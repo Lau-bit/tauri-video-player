@@ -118,6 +118,9 @@ window.videoAPI = {
 
   getSubtitles: filePath => invoke('get_subtitles', { filePath }),
 
+  // Every frame's presentation time (ffprobe), for the precision seek layer.
+  probeFrames: filePath => invoke('probe_frames', { filePath }),
+
   onMinimizeChange: callback => {
     let unlisten = null;
     listenHere('window-minimize-changed', event => callback(event.payload)).then(fn => {
