@@ -1480,6 +1480,7 @@ function fineEdgeScroll(now) {
 }
 
 fineWrap.addEventListener('pointerdown', (e) => {
+  if (e.button === 0) fineEatContextMenu = false;
   if (e.button !== 0 || !video.src) return;
   e.preventDefault();
   fineWrap.setPointerCapture(e.pointerId);
@@ -1490,6 +1491,8 @@ fineWrap.addEventListener('pointerdown', (e) => {
 
 fineWrap.addEventListener('pointermove', (e) => {
   const x = finePointerX(e);
+  // A right press during a drag arrives here as a chorded-button pointermove (captured).
+  if (fine.drag && (e.buttons & 2)) fineEatContextMenu = true;
   if (fine.drag) {
     fine.drag.x = x;
     fineGoToFrame(frameUnderX(fineDragX(x)));
@@ -1510,7 +1513,37 @@ fineWrap.addEventListener('pointercancel', endFineDrag);
 fineWrap.addEventListener('lostpointercapture', endFineDrag);
 fineWrap.addEventListener('pointerleave', () => { fine.hover = null; scheduleFineDraw(); });
 
-fineWrap.addEventListener('wheel', (e) => {
+// No context menu from either seek bar (this ruler or the main #seekbar), ever, and none
+// from a right click made while dragging one — wherever the pointer has wandered. The
+// menu opens on right RELEASE, which can come after the left button already ended the
+// drag, hence the flag. (isScrubbing is the main seekbar's drag, declared further down.)
+let fineEatContextMenu = false;
+document.addEventListener('mousedown', (e) => {
+  if (e.button === 2 && (fine.drag || isScrubbing)) fineEatContextMenu = true;
+}, true);
+document.addEventListener('contextmenu', (e) => {
+  if (fine.drag || isScrubbing || fineEatContextMenu ||
+      fineWrap.contains(e.target) || e.target === seekbar) {
+    e.preventDefault();
+    fineEatContextMenu = false;
+  }
+}, true);
+
+fineWrap.addEventListener('wheel', fineWheel, { passive: false });
+
+// The wheel steps frames from the main seekbar too (its whole row, so not just the 3px
+// track), and — while the ruler is showing — from the strip between the two bars, which
+// is a #controls margin with no element of its own, hence the clientY test.
+const seekbarRow = document.getElementById('seekbar-row');
+controls.addEventListener('wheel', (e) => {
+  if (fineWrap.contains(e.target)) return;   // has its own listener
+  const inGap = document.body.classList.contains('fine-show') &&
+    e.clientY >= fineRow.getBoundingClientRect().bottom &&
+    e.clientY < seekbarRow.getBoundingClientRect().top;
+  if (inGap || seekbarRow.contains(e.target)) fineWheel(e);
+}, { passive: false });
+
+function fineWheel(e) {
   e.preventDefault();   // also keeps Ctrl+wheel from zooming the whole webview
   if (!video.src) return;
   if (e.ctrlKey) {
@@ -1522,7 +1555,7 @@ fineWrap.addEventListener('wheel', (e) => {
   // Shift+wheel arrives as horizontal scroll on Windows, hence deltaX.
   const dir = Math.sign(e.deltaY || e.deltaX);
   if (dir) fineStep(dir * (e.shiftKey ? 10 : 1));
-}, { passive: false });
+}
 
 new ResizeObserver(scheduleFineDraw).observe(fineWrap);
 
@@ -1956,7 +1989,9 @@ video.addEventListener('click', () => {
 let isScrubbing = false;
 let scrubTime = null;   // the seek the drag last asked for; what the precision ruler shows
 
-seekbar.addEventListener('mousedown', () => {
+seekbar.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  fineEatContextMenu = false;
   isScrubbing = true;
   scrubTime = null;
   updateFineVisibility();
@@ -1975,8 +2010,9 @@ seekbar.addEventListener('input', () => {
   }
 });
 
-document.addEventListener('mouseup', () => {
-  if (!isScrubbing) return;
+document.addEventListener('mouseup', (e) => {
+  // Only the LEFT release ends a scrub: a right click mid-drag must not cut it short.
+  if (!isScrubbing || e.button !== 0) return;
   isScrubbing = false;
   scrubTime = null;
   updateFineVisibility();    // a drag during playback lets the precision bar go again

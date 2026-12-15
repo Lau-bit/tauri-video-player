@@ -405,8 +405,11 @@ body.zoom-fill #controls {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 22px;
-  margin: 0 2px 8px;
+  /* Taller than it once was (22px) but with less air around it: the -5px top margin eats
+     into #controls' 8px top padding. Below it, 2px + the seekbar's own 5px above its
+     centred track (#seekbar is a 13px block now, so its thumb no longer overhangs). */
+  height: 28px;
+  margin: -5px 2px 2px;
   opacity: 0;
   visibility: hidden;       /* not display:none — keeps the space, and the canvas its size */
   transition: opacity 120ms ease, visibility 0s linear 120ms;
@@ -642,9 +645,15 @@ body.zoom-fill #crop-overlay {
 .crop-handle[data-handle="w"]  { top: calc(50% - 6px);  left: -6px;   cursor: ew-resize; }
 .crop-handle[data-handle="e"]  { top: calc(50% - 6px);  right: -6px;  cursor: ew-resize; }
 
+/* The input is a block as tall as its thumb, with the 3px track painted as a centred
+   background strip. As a 3px inline-block it sat on a text baseline at the bottom of a
+   ~22px line box, leaving ~15px of dead black above the track (measured), with a 3px hit
+   target and the A-B markers centred 5px off the track. */
 #seekbar {
+  display: block;
   width: 100%;
-  height: 3px;
+  height: 13px;
+  margin: 0;
   -webkit-appearance: none;
   appearance: none;
   background: linear-gradient(
@@ -653,15 +662,14 @@ body.zoom-fill #crop-overlay {
     var(--accent) var(--seek-fill, 0%),
     rgba(255, 255, 255, 0.22) var(--seek-fill, 0%),
     rgba(255, 255, 255, 0.22) 100%
-  );
-  border-radius: 3px;
+  ) center / 100% 3px no-repeat;
   outline: none;
   cursor: pointer;
-  transition: height 0.12s ease;
+  transition: background-size 0.12s ease;
 }
 
 #seekbar:hover {
-  height: 5px;
+  background-size: 100% 5px;
 }
 
 #seekbar::-webkit-slider-thumb {
