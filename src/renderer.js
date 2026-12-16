@@ -1304,35 +1304,24 @@ function formatFps(fps) {
 function updateFineReadout() {
   const exact = fineHasTable();
   const frame = currentFrame();
-  const count = fineFrameCount();
   fineFrameEl.textContent = (exact ? 'F ' : 'F ~') + frame;
   fineTimeEl.textContent = formatPreciseTime(frameStart(frame) - state.timeOrigin);
-  fineReadout.title =
-    `Frame ${frame}${isFinite(count) ? ' of ' + count : ''} (counted from 0)` +
-    (exact ? '' : ' — approximate: no frame table for this file') +
-    '\nClick or press G to jump to a frame (123), a step (+10 / -10) or a time (1:23.456, 83.5s)';
 
+  // No tooltips anywhere on the precision bar (user, 2026-12-15): what the readout and
+  // rate label mean is in the Keys & mouse panel (?) instead.
   let rate;
-  let rateTitle;
   if (fine.probing && !exact) {
     rate = '…';
-    rateTitle = 'Reading frame timestamps…';
   } else if (exact) {
     const span = fine.pts[fine.pts.length - 1] - fine.pts[0];
     const fps = fine.avgFps ?? (span > 0 ? (fine.pts.length - 1) / span : null);
     rate = fine.vfr ? 'VFR' : (fps ? formatFps(fps) + ' fps' : '');
-    rateTitle = fine.vfr
-      ? `Variable frame rate${fps ? ' (avg ' + formatFps(fps) + ' fps)' : ''} — every frame is indexed exactly`
-      : 'Frame-exact: every frame timestamp is known';
   } else if (fine.nominalFps) {
     rate = '~' + formatFps(fine.nominalFps) + ' fps';
-    rateTitle = 'Frame positions estimated from the nominal rate';
   } else {
     rate = '~' + formatFps(1 / frameDuration) + ' fps';
-    rateTitle = 'Frame rate measured during playback (ffprobe not available)';
   }
   fineRateEl.textContent = rate;
-  fineRateEl.title = rateTitle;
 }
 
 // ---- Ruler ----
@@ -1978,6 +1967,8 @@ video.addEventListener('ratechange', () => {
 let videoPointerDownAt = 0;
 video.addEventListener('pointerdown', () => { videoPointerDownAt = Date.now(); });
 video.addEventListener('click', () => {
+  // A click that only dismissed the Keys & mouse panel is not a play/pause.
+  if (helpDismissClick) { helpDismissClick = false; return; }
   if ((state.zoomFill || state.zoom > 1) && panMoved) return;
   if (Date.now() - videoPointerDownAt <= 300) togglePlayPause();
 });
@@ -2330,6 +2321,36 @@ btnFullscreen.addEventListener('click', () => {
 });
 
 // ==============================
+// Keys & mouse panel (? / F1)
+// ==============================
+const helpPanel    = document.getElementById('help-panel');
+const btnHelp      = document.getElementById('btn-help');
+const btnHelpClose = document.getElementById('btn-help-close');
+
+function setHelpOpen(open) {
+  helpPanel.hidden = !open;
+  btnHelp.classList.toggle('active', open);
+  if (open) document.getElementById('help-body').scrollTop = 0;
+}
+btnHelp.addEventListener('click', () => setHelpOpen(helpPanel.hidden));
+btnHelpClose.addEventListener('click', () => setHelpOpen(false));
+// The panel lives inside #player-container: keep its clicks, drags and wheel (it scrolls)
+// from reaching the container's pan / Ctrl+wheel zoom and the video's play toggle.
+for (const type of ['mousedown', 'pointerdown', 'click', 'wheel']) {
+  helpPanel.addEventListener(type, (e) => e.stopPropagation());
+}
+// Clicking anywhere else closes it (the ? button toggles on its own). On the video that
+// click only dismisses — it does not also start or stop playback.
+let helpDismissClick = false;
+document.addEventListener('mousedown', (e) => {
+  helpDismissClick = false;
+  if (!helpPanel.hidden && !helpPanel.contains(e.target) && !btnHelp.contains(e.target)) {
+    setHelpOpen(false);
+    helpDismissClick = e.target === video;
+  }
+});
+
+// ==============================
 // Keyboard Shortcuts
 // ==============================
 document.addEventListener('keydown', async (e) => {
@@ -2350,6 +2371,17 @@ document.addEventListener('keydown', async (e) => {
   }
 
   switch (true) {
+    case (e.key === '?' || e.key === 'F1') && !e.ctrlKey && !e.metaKey: {
+      e.preventDefault();   // F1 would otherwise open WebView2's help
+      setHelpOpen(helpPanel.hidden);
+      break;
+    }
+
+    case e.key === 'Escape' && !helpPanel.hidden: {
+      setHelpOpen(false);
+      break;
+    }
+
     case e.code === 'Space' && !e.shiftKey && !e.ctrlKey && !e.metaKey: {
       e.preventDefault();
       togglePlayPause();

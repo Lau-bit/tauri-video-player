@@ -69,6 +69,84 @@
       </div>
     </div>
 
+    <!-- Keys & mouse reference (? / F1 / the ? button). The frame ruler carries no
+         tooltips; everything it does is listed here instead. -->
+    <div id="help-panel" role="dialog" aria-label="Keys and mouse" hidden>
+      <div id="help-head">
+        <span>Keys &amp; mouse</span>
+        <button id="btn-help-close" aria-label="Close">&#x2715;</button>
+      </div>
+      <div id="help-body">
+        <section>
+          <h3>Playback</h3>
+          <dl>
+            <dt><kbd>Space</kbd> · click video</dt><dd>Play / pause</dd>
+            <dt><kbd>&larr;</kbd> <kbd>&rarr;</kbd></dt><dd>Seek 5 s (&times; speed)</dd>
+            <dt><kbd>,</kbd> <kbd>.</kbd></dt><dd>Step one frame back / forward</dd>
+            <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Speed &minus; / + 0.05&times;</dd>
+            <dt><kbd>Ctrl</kbd>+<kbd>&darr;</kbd> <kbd>&uarr;</kbd></dt><dd>Speed &minus; / + 0.25&times;</dd>
+            <dt><kbd>0</kbd></dt><dd>Normal speed</dd>
+            <dt><kbd>&uarr;</kbd> <kbd>&darr;</kbd></dt><dd>Volume &plusmn;10%</dd>
+            <dt><kbd>M</kbd></dt><dd>Mute</dd>
+            <dt><kbd>L</kbd></dt><dd>Loop</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Frame-accurate seek</h3>
+          <dl>
+            <dt><kbd>P</kbd> · Frame button</dt><dd>Frame ruler on / off &mdash; it shows while paused or while dragging the main seekbar</dd>
+            <dt><kbd>Shift</kbd>+<kbd>&larr;</kbd> <kbd>&rarr;</kbd></dt><dd>&plusmn;1 frame</dd>
+            <dt><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>&larr;</kbd> <kbd>&rarr;</kbd></dt><dd>&plusmn;10 frames</dd>
+            <dt><kbd>G</kbd> · click readout</dt><dd>Go to: <code>123</code> frame, <code>+10</code> / <code>-10</code> step, <code>1:23.456</code> or <code>83.5s</code> time &mdash; <kbd>Enter</kbd> jumps, <kbd>Esc</kbd> cancels</dd>
+            <dt>Click / drag ruler</dt><dd>Pick a frame; hold past either end to scroll (faster the further out)</dd>
+            <dt>Wheel on either bar</dt><dd>&plusmn;1 frame (<kbd>Shift</kbd> &times;10)</dd>
+            <dt><kbd>Ctrl</kbd>+wheel on either bar</dt><dd>Zoom the ruler</dd>
+            <dt>Readout</dt><dd><code>F 42</code> = frame index from 0; <code>~</code> = approximate (no frame table); <code>VFR</code> = variable frame rate, still indexed exactly</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Folder</h3>
+          <dl>
+            <dt><kbd>N</kbd> <kbd>B</kbd></dt><dd>Older / newer video in the folder</dd>
+            <dt><kbd>A</kbd> · Next</dt><dd>Switch to the next video when this one ends</dd>
+            <dt><kbd>Shift</kbd>+<kbd>A</kbd> · Play</dt><dd>Autoplay switched videos</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>View</h3>
+          <dl>
+            <dt><kbd>F</kbd></dt><dd>Fullscreen</dd>
+            <dt><kbd>Shift</kbd>+<kbd>Q</kbd></dt><dd>Hide all UI</dd>
+            <dt><kbd>Ctrl</kbd>+wheel on video</dt><dd>Zoom toward the cursor</dd>
+            <dt>Drag video</dt><dd>Pan while zoomed</dd>
+            <dt><kbd>C</kbd></dt><dd>Reset zoom / pan</dd>
+            <dt><kbd>Z</kbd></dt><dd>Zoom to fill the window</dd>
+            <dt><kbd>X</kbd></dt><dd>Re-centre zoom-to-fill</dd>
+            <dt><kbd>S</kbd> · CC</dt><dd>Subtitles (an <code>.srt</code> / <code>.vtt</code> beside the video)</dd>
+            <dt><kbd>Esc</kbd></dt><dd>Leave fullscreen, then zoom-to-fill, then hidden UI</dd>
+            <dt>Double-click title bar</dt><dd>Maximize / restore</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>A-B section</h3>
+          <dl>
+            <dt>A-B</dt><dd>Loop a section &mdash; drag its markers on the seekbar</dd>
+            <dt>Crop</dt><dd>Drag the box on the video to crop the saved clip</dd>
+            <dt>No Audio</dt><dd>Save the clip without sound</dd>
+            <dt>Save A-B</dt><dd>Write the section as a new file</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Files</h3>
+          <dl>
+            <dt>Drop a file · Open</dt><dd>Open a video in this window</dd>
+            <dt>&#x270F; (right-click)</dt><dd>Open in the video editor (set its path)</dd>
+            <dt><kbd>?</kbd> <kbd>F1</kbd></dt><dd>This list</dd>
+          </dl>
+        </section>
+      </div>
+    </div>
+
     <!-- Empty state (shown when no video loaded) -->
     <div id="empty-state">
       <div id="empty-icon">&#x25B6;</div>
@@ -85,13 +163,13 @@
          Its row is reserved while the Frame toggle (P) is on; the bar itself shows only
          while paused or while the main bar is being dragged. -->
     <div id="fine-row">
-      <div id="fine-readout" title="Current frame and exact time — click or press G to jump to a frame or time">
+      <div id="fine-readout">
         <span id="fine-frame">&mdash;</span>
         <span id="fine-time"></span>
         <input id="fine-goto" type="text" spellcheck="false" autocomplete="off"
                placeholder="frame, +/-n, or 1:23.456">
       </div>
-      <div id="fine-wrap" title="Drag or click to pick a frame · wheel steps frames (Shift ×10) · Ctrl+wheel zooms">
+      <div id="fine-wrap">
         <canvas id="fine-canvas"></canvas>
       </div>
       <span id="fine-rate"></span>
@@ -155,6 +233,7 @@
           </svg>
         </button>
         <button id="btn-fullscreen" title="Fullscreen (F)">&#x26F6;</button>
+        <button id="btn-help" class="toggle-btn" title="Keys &amp; mouse (? or F1)" aria-label="Keys and mouse help">?</button>
       </div>
 
     </div>

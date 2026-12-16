@@ -1685,7 +1685,20 @@ pub fn run() {
                 // WebView2 loses its render surface when moved to a monitor with a
                 // different DPI scale. Forcing set_size with the new size triggers
                 // WebView2 to reinitialize the surface and clears the black screen.
-                let _ = window.set_size(tauri::Size::Physical(*new_inner_size));
+                //
+                // NEVER on a maximized (or fullscreen) window: tao's `set_inner_size`
+                // clears its MAXIMIZED flag, which runs ShowWindow(SW_RESTORE) and drops
+                // WS_MAXIMIZE. Win+Shift+Arrow onto a monitor of another scale then left a
+                // window that LOOKED maximized but was a plain full-screen-sized window
+                // whose restore size was that same rect — Restore did nothing and snapping
+                // misbehaved (measured 2026-12-15 on the 125%/100% monitors). A maximized
+                // window is resized to the new monitor by Windows anyway, which already
+                // gives WebView2 the resize it needs.
+                let maximized_or_fullscreen = window.is_maximized().unwrap_or(false)
+                    || window.is_fullscreen().unwrap_or(false);
+                if !maximized_or_fullscreen {
+                    let _ = window.set_size(tauri::Size::Physical(*new_inner_size));
+                }
             }
             _ => {}
         })
