@@ -84,6 +84,26 @@ fn assert_decodes_cleanly(path: &Path) {
     assert!(errors.trim().is_empty(), "{} decoded with errors: {errors}", path.display());
 }
 
+/// A stand-in Recycle Bin: `dir/bin/<name>`. Tests never touch the real one — the real
+/// `recycle_file` is exercised by the ignored `real_recycle_bin_round_trip`.
+fn bin_in(dir: &Path) -> impl Fn(&Path) -> Result<(), String> {
+    let bin = dir.join("bin");
+    move |path: &Path| {
+        fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+        fs::rename(path, bin.join(path.file_name().unwrap())).map_err(|e| e.to_string())
+    }
+}
+
+/// For saves that must never need to recycle anything: calling it fails the test.
+fn no_recycle(path: &Path) -> Result<(), String> {
+    panic!("nothing should have been recycled, but {} was", path.display());
+}
+
+/// A Recycle Bin that refuses, like a share with none or a file still held open.
+fn refusing_recycle(_path: &Path) -> Result<(), String> {
+    Err("no Recycle Bin here".to_string())
+}
+
 fn assert_no_scratch_left(dir: &Path) {
     let leftovers: Vec<String> = fs::read_dir(dir)
         .expect("read dir")
@@ -106,13 +126,124 @@ fn overwriting_the_source_in_place_produces_the_cut() {
     make_clip(&clip, 10);
 
     let path = clip.to_string_lossy().to_string();
-    save_section_blocking(path.clone(), 3.0, 10.0, path, false, None).expect("save should succeed");
+    let note = save_section_blocking(path.clone(), 3.0, 10.0, path, false, None, &bin_in(&dir))
+        .expect("save should succeed");
 
     assert!(clip.exists(), "the original was deleted");
     let duration = duration_of(&clip);
     assert!((duration - 7.0).abs() < 0.5, "expected a ~7s cut, got {duration}s");
     assert_decodes_cleanly(&clip);
     assert_no_scratch_left(&dir);
+
+    // The full original went to the Recycle Bin under its own name, intact.
+    let recycled = dir.join("bin").join("Clip.mp4");
+    assert!(recycled.exists(), "the original did not reach the Recycle Bin");
+    let original = duration_of(&recycled);
+    assert!((original - 10.0).abs() < 0.5, "the recycled original is {original}s, not 10s");
+    assert_decodes_cleanly(&recycled);
+    assert!(note.contains("Recycle Bin"), "the user is not told where the original went: {note:?}");
+}
+
+/// When the existing file can't be recycled, it is not replaced either: it stays exactly
+/// as it was, and the finished cut is kept beside it under a free name.
+#[test]
+fn an_unrecyclable_destination_is_left_alone_and_the_cut_is_parked() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = test_dir("norecycle");
+    let clip = dir.join("Clip.mp4");
+    make_clip(&clip, 10);
+    let before = fs::read(&clip).expect("read clip");
+
+    let path = clip.to_string_lossy().to_string();
+    let error = save_section_blocking(path.clone(), 3.0, 10.0, path, false, None, &refusing_recycle)
+        .expect_err("a refused recycle must fail the save");
+
+    assert_eq!(before, fs::read(&clip).unwrap(), "the original was modified");
+    let parked = dir.join("Clip (1).mp4");
+    assert!(parked.exists(), "the cut was thrown away: {error}");
+    assert!((duration_of(&parked) - 7.0).abs() < 0.5);
+    assert!(error.contains("Clip (1).mp4"), "the error doesn't say where the cut is: {error}");
+    assert_no_scratch_left(&dir);
+}
+
+/// A save to a fresh name has nothing to recycle and nothing to report.
+#[test]
+fn saving_to_a_new_name_recycles_nothing() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = test_dir("newname");
+    let clip = dir.join("Clip.mp4");
+    make_clip(&clip, 6);
+    let before = fs::read(&clip).expect("read clip");
+    let out = dir.join("Clip_cut.mp4");
+
+    let note = save_section_blocking(
+        clip.to_string_lossy().to_string(),
+        1.0,
+        4.0,
+        out.to_string_lossy().to_string(),
+        false,
+        None,
+        &no_recycle,
+    )
+    .expect("save should succeed");
+
+    assert_eq!(note, "");
+    assert_eq!(before, fs::read(&clip).unwrap(), "the source was modified");
+    assert!((duration_of(&out) - 3.0).abs() < 0.5);
+    assert_no_scratch_left(&dir);
+}
+
+/// The gate in front of the swap: ffmpeg exiting 0 is not enough to replace a file.
+#[test]
+fn a_cut_that_is_empty_unreadable_or_short_is_refused() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = test_dir("verify");
+    let empty = dir.join("empty.mp4");
+    fs::write(&empty, b"").unwrap();
+    let junk = dir.join("junk.mp4");
+    fs::write(&junk, b"this is not a video").unwrap();
+    let clip = dir.join("four.mp4");
+    make_clip(&clip, 4);
+
+    assert!(verify_cut(&empty, 4.0, true).is_err(), "an empty cut passed");
+    assert!(verify_cut(&junk, 4.0, true).is_err(), "an unreadable cut passed");
+    assert!(verify_cut(&clip, 9.0, true).is_err(), "a 4s cut passed for a 9s section");
+    assert!(verify_cut(&clip, 4.0, true).is_ok(), "a correct cut was refused");
+    // A stream copy can start a little before A, so longer is fine.
+    assert!(verify_cut(&clip, 3.0, true).is_ok(), "a slightly long cut was refused");
+}
+
+/// The real Recycle Bin, once, by hand: `cargo test -- --ignored real_recycle_bin`.
+/// Recycles a uniquely named scratch file, finds it in the bin, then purges just that item.
+#[test]
+#[ignore]
+fn real_recycle_bin_round_trip() {
+    let dir = test_dir("realbin");
+    let name = format!("vp-recycle-probe-{}.txt", std::process::id());
+    let file = dir.join(&name);
+    fs::write(&file, b"probe").unwrap();
+
+    recycle_file(&file).expect("recycle should succeed on a local drive");
+    assert!(!file.exists(), "the file is still in place");
+
+    let items: Vec<_> = trash::os_limited::list()
+        .expect("list the Recycle Bin")
+        .into_iter()
+        .filter(|item| item.name == name.as_str())
+        .collect();
+    assert_eq!(items.len(), 1, "the file is not in the Recycle Bin");
+    assert_eq!(
+        fs::canonicalize(&items[0].original_parent).unwrap(),
+        fs::canonicalize(&dir).unwrap(),
+        "Restore would not put it back where it was"
+    );
+    trash::os_limited::purge_all(items).expect("purge the probe");
 }
 
 /// One file, two path strings. ffmpeg's own in-place guard is a plain string compare, so
@@ -134,7 +265,8 @@ fn case_differing_destination_does_not_truncate_the_source() {
         "these must resolve to one file for this test to mean anything"
     );
 
-    save_section_blocking(source, 3.0, 10.0, destination, false, None).expect("save should succeed");
+    save_section_blocking(source, 3.0, 10.0, destination, false, None, &bin_in(&dir))
+        .expect("save should succeed");
 
     let duration = duration_of(&clip);
     assert!(
@@ -166,6 +298,7 @@ fn a_failed_save_leaves_an_existing_destination_alone() {
         destination.to_string_lossy().to_string(),
         false,
         None,
+        &no_recycle,
     );
 
     assert!(result.is_err(), "a junk source should fail");
@@ -185,6 +318,7 @@ fn a_missing_source_is_rejected_before_ffmpeg_runs() {
         destination.to_string_lossy().to_string(),
         false,
         None,
+        &no_recycle,
     );
     assert!(result.is_err());
     assert!(!destination.exists(), "nothing should have been created");
@@ -197,8 +331,8 @@ fn an_empty_or_inverted_section_is_rejected() {
     fs::write(&clip, b"placeholder").expect("write placeholder");
     let out = dir.join("out.mp4").to_string_lossy().to_string();
     let src = clip.to_string_lossy().to_string();
-    assert!(save_section_blocking(src.clone(), 5.0, 5.0, out.clone(), false, None).is_err());
-    assert!(save_section_blocking(src, 8.0, 2.0, out, false, None).is_err());
+    assert!(save_section_blocking(src.clone(), 5.0, 5.0, out.clone(), false, None, &no_recycle).is_err());
+    assert!(save_section_blocking(src, 8.0, 2.0, out, false, None, &no_recycle).is_err());
 }
 
 #[test]
@@ -413,4 +547,23 @@ fn frame_rate_parsing_rejects_nonsense() {
     assert_eq!(parse_rate("90000/1"), None);
     assert_eq!(parse_rate("1/0"), None);
     assert_eq!(parse_rate("garbage"), None);
+}
+
+#[test]
+fn open_dialog_starts_in_newest_recordings_month_by_name() {
+    let root = test_dir("recordings-months");
+    for name in ["Recordings 06-2026", "Recordings 12-2025", "Recordings 11-2026", "NSFW", "Recordings 13-2026"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    fs::write(root.join("Recordings 12-2026"), b"a file, not a folder").unwrap();
+    // Touch an old month last, so mtime would pick the wrong one.
+    fs::write(root.join("Recordings 06-2026").join("moved.mp4"), b"x").unwrap();
+    assert_eq!(newest_month_folder(&root), Some(root.join("Recordings 11-2026")));
+
+    let empty = test_dir("recordings-none");
+    fs::create_dir_all(empty.join("Quest")).unwrap();
+    assert_eq!(newest_month_folder(&empty), None);
+    assert_eq!(newest_month_folder(&empty.join("missing")), None);
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&empty);
 }

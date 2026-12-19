@@ -70,7 +70,6 @@ struct FolderCacheEntry {
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
-    editor_path: Option<String>,
     auto_switch: Option<bool>,
     autoplay_switched: Option<bool>,
 }
@@ -105,6 +104,9 @@ struct AppState {
     last_maximized: Mutex<HashMap<String, bool>>,
     /// Last minimized state broadcast to each window. Touched only on the main thread.
     last_minimized: Mutex<HashMap<String, bool>>,
+    /// Windows that were maximized when they went fullscreen, to re-maximize on the way out
+    /// (see `window_toggle_fullscreen`).
+    fullscreen_from_maximized: Mutex<HashSet<String>>,
     /// The running ffprobe frame-table probe of each window (see `probe_frames`).
     frame_probes: Mutex<HashMap<String, FrameProbeJob>>,
     frame_probe_counter: AtomicU64,
@@ -1018,6 +1020,9 @@ fn forget_window(app: &AppHandle, label: &str) {
     if let Ok(mut last_minimized) = state.last_minimized.lock() {
         last_minimized.remove(label);
     };
+    if let Ok(mut from_maximized) = state.fullscreen_from_maximized.lock() {
+        from_maximized.remove(label);
+    };
 }
 
 /// Minimized state has no event to hang off: WebView2 does not fire `visibilitychange`
@@ -1089,17 +1094,39 @@ fn mark_window_occupied(state: tauri::State<'_, AppState>, window: WebviewWindow
     }
 }
 
+/// Where the Open dialog starts: the newest `Recordings MM-YYYY` folder under the user's
+/// Videos\Recordings, else Recordings itself, else None (the dialog's own default).
+/// Both the Videos known folder AND %USERPROFILE%\Videos are tried: on this machine the
+/// known folder is redirected to D:\ while the recorder writes under C:\Users\<me>\Videos.
 #[tauri::command]
-fn get_editor_path(app: AppHandle) -> Option<String> {
-    load_settings(&app).editor_path
+fn default_open_dir(app: AppHandle) -> Option<String> {
+    let path = app.path();
+    let root = [path.video_dir().ok(), path.home_dir().ok().map(|home| home.join("Videos"))]
+        .into_iter()
+        .flatten()
+        .map(|videos| videos.join("Recordings"))
+        .find(|root| root.is_dir())?;
+    newest_month_folder(&root)
+        .or(Some(root))
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
-fn set_editor_path(app: AppHandle, editor_path: String) -> Result<String, String> {
-    let mut settings = load_settings(&app);
-    settings.editor_path = Some(editor_path.clone());
-    save_settings(&app, &settings)?;
-    Ok(editor_path)
+/// Newest by the month in the NAME, not by mtime: an old month's folder is touched
+/// whenever a file is moved into it (measured: 06-2026 last written in September).
+fn newest_month_folder(root: &Path) -> Option<PathBuf> {
+    fs::read_dir(root)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (month, year) = name.strip_prefix("Recordings ")?.split_once('-')?;
+            let month: u32 = month.parse().ok()?;
+            let year: u32 = year.parse().ok()?;
+            (1..=12).contains(&month).then(|| ((year, month), entry.path()))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, path)| path)
 }
 
 #[tauri::command]
@@ -1113,18 +1140,6 @@ fn set_autoplay_switched(app: AppHandle, autoplay_switched: bool) -> Result<bool
     settings.autoplay_switched = Some(autoplay_switched);
     save_settings(&app, &settings)?;
     Ok(autoplay_switched)
-}
-
-#[tauri::command]
-fn open_editor(app: AppHandle) -> Result<(), String> {
-    let Some(editor_path) = load_settings(&app).editor_path else {
-        return Err("No editor configured".to_string());
-    };
-
-    Command::new(editor_path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
 }
 
 fn transcode_failed(error: String) -> TranscodeResult {
@@ -1373,8 +1388,78 @@ fn is_same_video_file(a: String, b: String) -> bool {
     is_same_file(Path::new(&a), Path::new(&b))
 }
 
+/// What ffprobe can say about a media file: its container duration and whether it holds
+/// a video stream. `None` when ffprobe can't read the file at all.
+struct ProbedMedia {
+    duration: f64,
+    has_video: bool,
+}
+
+fn probe_media(path: &Path) -> Option<ProbedMedia> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type",
+        "-of",
+        "default=noprint_wrappers=1",
+    ])
+    .arg(path);
+    no_window(&mut cmd);
+    let out = cmd.stderr(Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut duration = None;
+    let mut has_video = false;
+    for line in text.lines() {
+        if let Some(value) = line.trim().strip_prefix("duration=") {
+            duration = value.parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0);
+        } else if line.trim() == "codec_type=video" {
+            has_video = true;
+        }
+    }
+    Some(ProbedMedia { duration: duration?, has_video })
+}
+
+/// Checks the finished scratch cut BEFORE it is allowed to replace anything. ffmpeg
+/// exiting 0 is not proof of a good file, and once the swap happens the old file is gone
+/// from its path — so a cut that ffprobe can't read, that lost the video, or that is far
+/// shorter than the section asked for is refused. Longer is fine: a stream copy starts on
+/// the keyframe before A.
+fn verify_cut(cut: &Path, expected: f64, source_had_video: bool) -> Result<(), String> {
+    let size = fs::metadata(cut).map(|meta| meta.len()).unwrap_or(0);
+    if size == 0 {
+        return Err("the cut came out empty".to_string());
+    }
+    let probed = probe_media(cut).ok_or_else(|| "the cut can't be read back".to_string())?;
+    if source_had_video && !probed.has_video {
+        return Err("the cut has no video stream".to_string());
+    }
+    let minimum = expected * 0.9 - 0.5;
+    if probed.duration < minimum {
+        return Err(format!(
+            "the cut is {:.1}s long, the section is {:.1}s",
+            probed.duration, expected
+        ));
+    }
+    Ok(())
+}
+
+/// Sends a file that is about to be replaced to the Recycle Bin, under its own name and
+/// folder, so Restore puts it back exactly where it was. `trash` (5.4+) only ever
+/// recycles: where it can't (a share with no Recycle Bin, a file too big for it, a file
+/// still held open) it fails and leaves the file alone — it never deletes outright.
+fn recycle_file(path: &Path) -> Result<(), String> {
+    trash::delete(path).map_err(|error| error.to_string())
+}
+
 /// Async for the same reason as `transcode_file`: a cropped cut is a full re-encode, and
 /// as a sync command it held every window's invoke queue until it finished.
+///
+/// Ok carries a short note for the status line ("" when there is nothing to add).
 #[tauri::command]
 async fn save_section(
     file_path: String,
@@ -1383,9 +1468,9 @@ async fn save_section(
     output_path: String,
     strip_audio: bool,
     crop: Option<CropRect>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        save_section_blocking(file_path, start, end, output_path, strip_audio, crop)
+        save_section_blocking(file_path, start, end, output_path, strip_audio, crop, &recycle_file)
     })
     .await
     .map_err(|error| format!("Save task failed: {error}"))?
@@ -1398,7 +1483,8 @@ fn save_section_blocking(
     output_path: String,
     strip_audio: bool,
     crop: Option<CropRect>,
-) -> Result<(), String> {
+    recycle: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<String, String> {
     let duration = end - start;
     if duration <= 0.0 {
         return Err("Invalid section: end must be after start".to_string());
@@ -1406,6 +1492,15 @@ fn save_section_blocking(
     if !Path::new(&file_path).exists() {
         return Err(format!("Source file no longer exists: {file_path}"));
     }
+    // Read the source before anything runs: it may be the very file this save replaces.
+    // A section running past the end can only yield what the file holds.
+    let source = probe_media(Path::new(&file_path));
+    let expected = match &source {
+        Some(media) => (end.min(media.duration) - start).max(0.0),
+        None => duration,
+    };
+    let source_had_video = source.as_ref().map_or(true, |media| media.has_video);
+
     let mut cmd = Command::new("ffmpeg");
     if start > 0.01 {
         cmd.args(["-ss", &format!("{:.3}", start)]);
@@ -1477,26 +1572,58 @@ fn save_section_blocking(
         return Err(format!("ffmpeg exited with code {:?}", status.code()));
     }
 
-    // `fs::rename` is MoveFileEx(MOVEFILE_REPLACE_EXISTING) on Windows: the swap is
-    // atomic, so the destination is either the old file or the complete new one.
-    if fs::rename(&scratch, &final_path).is_ok() {
-        return Ok(());
+    // Nothing is replaced, and nothing is thrown away, unless the cut is sound. A bad cut
+    // is kept under a free name so the user can look at it; the destination is untouched.
+    if let Err(reason) = verify_cut(&scratch, expected, source_had_video) {
+        return Err(park_cut(
+            &scratch,
+            &final_path,
+            &format!("The cut looks wrong ({reason}), so {} was left untouched.", final_path.display()),
+        ));
     }
 
-    // Replace refused — the destination is typically still held open by a player. The cut
-    // is finished and valid, so park it under a free name rather than discard it.
-    let parked = unique_sibling(&final_path);
-    match fs::rename(&scratch, &parked) {
-        Ok(()) => Err(format!(
-            "Could not replace {} — it may still be open. The cut was saved as {} instead.",
-            final_path.display(),
-            parked.display()
-        )),
-        Err(error) => Err(format!(
-            "Could not write {}: {error}. The cut is at {}.",
-            final_path.display(),
-            scratch.display()
-        )),
+    // A file already at the destination — the source itself, or an older cut — goes to the
+    // Recycle Bin rather than being overwritten, so the replace can always be undone. If it
+    // can't be recycled it stays exactly where it is and the cut is parked beside it.
+    let replaced = fs::symlink_metadata(&final_path).is_ok();
+    if replaced {
+        if let Err(error) = recycle(&final_path) {
+            return Err(park_cut(
+                &scratch,
+                &final_path,
+                &format!(
+                    "Could not move {} to the Recycle Bin ({error}), so it was left untouched.",
+                    final_path.display()
+                ),
+            ));
+        }
+    }
+
+    if fs::rename(&scratch, &final_path).is_ok() {
+        return Ok(if replaced {
+            "previous file is in the Recycle Bin".to_string()
+        } else {
+            String::new()
+        });
+    }
+
+    // The name is free but the move still failed. The cut is finished and valid, so park
+    // it under a free name rather than discard it.
+    let why = if replaced {
+        format!("Could not write {} (the previous file is in the Recycle Bin).", final_path.display())
+    } else {
+        format!("Could not write {}.", final_path.display())
+    };
+    Err(park_cut(&scratch, &final_path, &why))
+}
+
+/// Moves a finished cut that may not go to `final_path` to a free `stem (n).ext` beside
+/// it, and builds the error message that says where it went.
+fn park_cut(scratch: &Path, final_path: &Path, why: &str) -> String {
+    let parked = unique_sibling(final_path);
+    match fs::rename(scratch, &parked) {
+        Ok(()) => format!("{why} The cut was saved as {}.", parked.display()),
+        Err(error) => format!("{why} The cut is at {} ({error}).", scratch.display()),
     }
 }
 
@@ -1521,11 +1648,43 @@ fn cleanup_temp(state: tauri::State<'_, AppState>, window: WebviewWindow, file_p
 }
 
 #[tauri::command]
-fn window_toggle_fullscreen(window: WebviewWindow) -> Result<bool, String> {
+fn window_toggle_fullscreen(
+    state: tauri::State<'_, AppState>,
+    window: WebviewWindow,
+) -> Result<bool, String> {
     let next = !window.is_fullscreen().map_err(|error| error.to_string())?;
-    window
-        .set_fullscreen(next)
-        .map_err(|error| error.to_string())?;
+    let label = window.label().to_string();
+    if next {
+        // Never go fullscreen straight from maximized. tao sizes the window to the monitor
+        // while it keeps WS_MAXIMIZE, and Windows files that monitor rect as the RESTORE
+        // rect; tao's SetWindowPlacement on the way out cannot undo it, because Windows
+        // ignores the restore rect of a window that is still maximized (measured
+        // 2026-12-19 — an external SetWindowPlacement fails the same way). Restore then did
+        // nothing visible and left a monitor-sized window that would not snap. So leave
+        // maximized first, and maximize again on the way out.
+        let maximized = window.is_maximized().map_err(|error| error.to_string())?;
+        if maximized {
+            window.unmaximize().map_err(|error| error.to_string())?;
+        }
+        if let Ok(mut from_maximized) = state.fullscreen_from_maximized.lock() {
+            if maximized {
+                from_maximized.insert(label);
+            } else {
+                from_maximized.remove(&label);
+            }
+        }
+        window.set_fullscreen(true).map_err(|error| error.to_string())?;
+    } else {
+        window.set_fullscreen(false).map_err(|error| error.to_string())?;
+        let was_maximized = state
+            .fullscreen_from_maximized
+            .lock()
+            .map(|mut from_maximized| from_maximized.remove(&label))
+            .unwrap_or(false);
+        if was_maximized {
+            window.maximize().map_err(|error| error.to_string())?;
+        }
+    }
     Ok(next)
 }
 
@@ -1631,14 +1790,12 @@ pub fn run() {
             frontend_ready,
             get_autoplay_switched,
             get_codec_info,
-            get_editor_path,
+            default_open_dir,
             get_folder_files,
             get_subtitles,
             mark_window_occupied,
-            open_editor,
             probe_frames,
             set_autoplay_switched,
-            set_editor_path,
             transcode_file,
             save_section,
             is_same_video_file,

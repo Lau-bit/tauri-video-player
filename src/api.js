@@ -28,10 +28,14 @@ const VIDEO_FILTERS = [
 
 window.videoAPI = {
   openFile: async () => {
+    // Starts in the newest Recordings month folder; null (none found) leaves the
+    // dialog to Windows' own default.
+    const defaultPath = await invoke('default_open_dir').catch(() => null);
     const selected = await dialog.open({
       multiple: false,
       directory: false,
       filters: VIDEO_FILTERS,
+      ...(defaultPath ? { defaultPath } : {}),
     });
     return selected || null;
   },
@@ -57,22 +61,6 @@ window.videoAPI = {
       if (unlisten) unlisten();
     };
   },
-
-  getEditorPath: () => invoke('get_editor_path'),
-  setEditorPath: editorPath => invoke('set_editor_path', { editorPath }),
-  browseEditor: async () => {
-    const selected = await dialog.open({
-      title: 'Select Video Editor',
-      multiple: false,
-      directory: false,
-      filters: [
-        { name: 'Applications & Scripts', extensions: ['exe', 'vbs', 'bat', 'cmd', 'ps1', 'lnk'] },
-        { name: 'All Files', extensions: ['*'] },
-      ],
-    });
-    return selected || null;
-  },
-  openEditor: () => invoke('open_editor'),
 
   getAutoplaySwitched: () => invoke('get_autoplay_switched'),
   setAutoplaySwitched: autoplaySwitched => invoke('set_autoplay_switched', { autoplaySwitched }),

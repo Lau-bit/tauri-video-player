@@ -51,6 +51,8 @@ function clamp(value, min, max) {
 
 // Per-video section positions remembered within the session (filePath → {start, end})
 const sectionPositions = new Map();
+// filePath → revision stamp, for files rewritten in place this session (see loadFile).
+const fileRevisions = new Map();
 
 const UI_HIDE_DELAY = 350; // ms — how long after mouse leaves before controls hide
 const MIN_PLAYBACK_RATE = 0.25;
@@ -82,7 +84,6 @@ const btnMute       = document.getElementById('btn-mute');
 const btnMinimize   = document.getElementById('btn-minimize');
 const btnMaximize   = document.getElementById('btn-maximize');
 const btnClose      = document.getElementById('btn-close');
-const btnEditor     = document.getElementById('btn-editor');
 const timeDisplay   = document.getElementById('time-display');
 const filenameDisplay = document.getElementById('filename-display');
 const playerContainer = document.getElementById('player-container');
@@ -91,7 +92,6 @@ const transcodeMsg  = document.getElementById('transcode-msg');
 const transcodeBar  = document.getElementById('transcode-bar');
 const transcodePct  = document.getElementById('transcode-pct');
 const btnCancelTranscode  = document.getElementById('btn-cancel-transcode');
-const btnSubtitles        = document.getElementById('btn-subtitles');
 const btnSectionLoop      = document.getElementById('btn-section-loop');
 const btnCrop             = document.getElementById('btn-crop');
 const btnStripAudio       = document.getElementById('btn-strip-audio');
@@ -122,30 +122,6 @@ const titlebarDrag = document.getElementById('titlebar-drag');
 titlebarDrag.addEventListener('mousedown', (e) => {
   if (e.button === 0) window.videoAPI.startWindowDrag();
 });
-
-// ==============================
-// Editor Button
-// ==============================
-let editorPath = null;
-
-async function loadEditorPath() {
-  editorPath = await window.videoAPI.getEditorPath();
-  btnEditor.classList.toggle('has-editor', !!editorPath);
-  btnEditor.title = editorPath
-    ? `Open Video Editor: ${editorPath}\n(right-click to change)`
-    : 'Set Video Editor (right-click to configure)';
-}
-
-async function browseAndSetEditor() {
-  const picked = await window.videoAPI.browseEditor();
-  if (!picked) return;
-  await window.videoAPI.setEditorPath(picked);
-  editorPath = picked;
-  btnEditor.classList.add('has-editor');
-  btnEditor.title = `Open Video Editor: ${picked}\n(right-click to change)`;
-}
-
-loadEditorPath();
 
 let autoplaySwitchedManualChanges = 0;
 
@@ -227,8 +203,14 @@ async function loadFile(filePath, forcePlay = false, fromNavigation = false) {
   }
 
   // Convert to safe file:// URL (handles Windows backslashes, spaces, Unicode)
-  const fileUrl = await window.videoAPI.getFileUrl(filePath);
+  let fileUrl = await window.videoAPI.getFileUrl(filePath);
   if (superseded()) return;
+  // A file this window rewrote (A-B save over its source) keeps its path, so its asset
+  // URL is unchanged and WebView2 serves the OLD bytes from cache — measured: a 7 s cut
+  // reloaded as the 10 s original. A revision query makes it a new URL; the asset
+  // protocol ignores the query.
+  const revision = fileRevisions.get(filePath);
+  if (revision) fileUrl += (fileUrl.includes('?') ? '&' : '?') + 'rev=' + revision;
 
   resetTimeModel();
   clearSubtitles();
@@ -1751,16 +1733,6 @@ function clearSubtitles() {
   state.subtitleUrls.forEach((url) => URL.revokeObjectURL(url));
   state.subtitleUrls = [];
   state.subtitlesOn = false;
-  updateSubtitleBtn();
-}
-
-function updateSubtitleBtn() {
-  const available = state.subtitleUrls.length > 0;
-  btnSubtitles.classList.toggle('has-subtitles', available);
-  btnSubtitles.classList.toggle('active', state.subtitlesOn);
-  btnSubtitles.title = available
-    ? (state.subtitlesOn ? 'Hide subtitles (S)' : 'Show subtitles (S)')
-    : 'No subtitle file found beside this video';
 }
 
 async function loadSubtitlesFor(filePath, sequence) {
@@ -1786,10 +1758,9 @@ async function loadSubtitlesFor(filePath, sequence) {
   });
 
   // Attached but not shown: subtitles appearing unasked on every file that happens to
-  // have a sidecar is worse than a button that lights up.
+  // have a sidecar is worse than having to press S.
   requestAnimationFrame(() => {
     for (const textTrack of video.textTracks) textTrack.mode = 'disabled';
-    updateSubtitleBtn();
   });
 }
 
@@ -1801,7 +1772,6 @@ function toggleSubtitles() {
     textTrack.mode = state.subtitlesOn && first ? 'showing' : 'disabled';
     if (state.subtitlesOn && first) first = false;
   }
-  updateSubtitleBtn();
 }
 
 // ==============================
@@ -2085,6 +2055,38 @@ let panLastY = 0;
 
 let panStartX = 0;
 let panStartY = 0;
+let panDownAt = 0;
+
+// A plain drag pans only once the button has been held this long, so a quick click or a
+// flick does not shove the picture; Ctrl+drag pans at once. Settings panel, 0 = off.
+const PAN_HOLD_KEY = 'view.panHoldMs';
+const PAN_HOLD_DEFAULT = 75;
+const panHoldInput = document.getElementById('set-pan-hold');
+let panHoldMs = readPanHold(localStorage.getItem(PAN_HOLD_KEY));
+
+function readPanHold(raw) {
+  const ms = raw === null || raw === '' ? PAN_HOLD_DEFAULT : Number(raw);
+  return Number.isFinite(ms) ? Math.max(0, Math.min(1000, Math.round(ms))) : PAN_HOLD_DEFAULT;
+}
+function applyPanHoldSetting() {
+  panHoldInput.value = panHoldMs;
+  document.getElementById('pan-hold-ms').textContent = panHoldMs;
+  document.body.classList.toggle('pan-hold-off', panHoldMs === 0);
+}
+panHoldInput.addEventListener('change', () => {
+  panHoldMs = readPanHold(panHoldInput.value);
+  localStorage.setItem(PAN_HOLD_KEY, String(panHoldMs));
+  applyPanHoldSetting();
+});
+panHoldInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === 'Escape') panHoldInput.blur();   // blur commits
+});
+window.addEventListener('storage', (e) => {
+  if (e.key !== PAN_HOLD_KEY) return;
+  panHoldMs = readPanHold(e.newValue);
+  applyPanHoldSetting();
+});
+applyPanHoldSetting();
 
 // Drag pans whenever there is something to pan: the free zoom (any mode) or zoom-to-fill.
 playerContainer.addEventListener('mousedown', (e) => {
@@ -2093,6 +2095,7 @@ playerContainer.addEventListener('mousedown', (e) => {
   e.preventDefault();   // no text/image selection while dragging
   isPanning = true;
   panMoved = false;
+  panDownAt = performance.now();
   panLastX = panStartX = e.clientX;
   panLastY = panStartY = e.clientY;
   document.body.classList.add('panning');
@@ -2100,12 +2103,19 @@ playerContainer.addEventListener('mousedown', (e) => {
 
 document.addEventListener('mousemove', (e) => {
   if (!isPanning) return;
+  // A few pixels of hand jitter is still a click (play/pause), not a pan.
+  if (Math.abs(e.clientX - panStartX) + Math.abs(e.clientY - panStartY) > 3) panMoved = true;
+  // Still inside the hold: movement so far is dropped, so the pan starts from where the
+  // pointer is when the hold ends instead of jumping to catch up.
+  if (!e.ctrlKey && performance.now() - panDownAt < panHoldMs) {
+    panLastX = e.clientX;
+    panLastY = e.clientY;
+    return;
+  }
   const dx = e.clientX - panLastX;
   const dy = e.clientY - panLastY;
   panLastX = e.clientX;
   panLastY = e.clientY;
-  // A few pixels of hand jitter is still a click (play/pause), not a pan.
-  if (Math.abs(e.clientX - panStartX) + Math.abs(e.clientY - panStartY) > 3) panMoved = true;
 
   const rect = playerContainer.getBoundingClientRect();
 
@@ -2143,10 +2153,32 @@ document.addEventListener('mouseup', () => {
   }
 });
 
-// Ctrl+wheel over the picture zooms toward the cursor. preventDefault (non-passive) also
-// stops the webview's own page zoom from taking the gesture.
+// Ctrl+wheel over the picture zooms toward the cursor — or the plain wheel too, when the
+// "zoom without Ctrl" setting is on. preventDefault (non-passive) also stops the webview's
+// own page zoom from taking the gesture.
+const WHEEL_ZOOM_KEY = 'view.wheelZoomNoCtrl';
+let wheelZoomNoCtrl = localStorage.getItem(WHEEL_ZOOM_KEY) === '1';
+
+function applyWheelZoomSetting() {
+  document.body.classList.toggle('wheel-zoom-free', wheelZoomNoCtrl);
+  document.getElementById('set-wheel-zoom').checked = wheelZoomNoCtrl;
+}
+document.getElementById('set-wheel-zoom').addEventListener('change', (e) => {
+  wheelZoomNoCtrl = e.target.checked;
+  localStorage.setItem(WHEEL_ZOOM_KEY, wheelZoomNoCtrl ? '1' : '0');
+  applyWheelZoomSetting();
+  e.target.blur();   // so Space plays/pauses again instead of re-toggling the box
+});
+// Every player window shares this localStorage: keep the others in step.
+window.addEventListener('storage', (e) => {
+  if (e.key !== WHEEL_ZOOM_KEY) return;
+  wheelZoomNoCtrl = e.newValue === '1';
+  applyWheelZoomSetting();
+});
+applyWheelZoomSetting();
+
 playerContainer.addEventListener('wheel', (e) => {
-  if (!e.ctrlKey) return;
+  if (!e.ctrlKey && !wheelZoomNoCtrl) return;
   e.preventDefault();
   if (!state.filePath) return;
   // deltaMode 1 = lines (rare on Windows); normalise to roughly pixels.
@@ -2236,6 +2268,8 @@ btnSaveSection.addEventListener('click', async () => {
   const resumeAt = video.currentTime;
   const wasPlaying = !video.paused && !video.ended;
   let saved = false;
+  let statusText = '';
+  let statusMs = 0;
 
   const prevName = filenameDisplay.textContent;
   saveMsg.textContent = crop ? 'Saving cropped A-B section…' : 'Saving A-B section…';
@@ -2249,16 +2283,17 @@ btnSaveSection.addEventListener('click', async () => {
   }
 
   try {
-    await window.videoAPI.saveSection(
+    // Ok carries a note, e.g. that the file it replaced went to the Recycle Bin.
+    const note = await window.videoAPI.saveSection(
       sourcePath, state.sectionStart, state.sectionEnd, outputPath, stripAudio, crop,
     );
     saved = true;
     const savedName = outputPath.replace(/\\/g, '/').split('/').pop();
-    filenameDisplay.textContent = 'Saved: ' + savedName;
-    setTimeout(() => { filenameDisplay.textContent = prevName; }, 3000);
+    statusText = 'Saved: ' + savedName + (note ? ' — ' + note : '');
+    statusMs = note ? 5000 : 3000;
   } catch (err) {
-    filenameDisplay.textContent = '⚠ Save failed: ' + (err?.message || String(err));
-    setTimeout(() => { filenameDisplay.textContent = prevName; }, 4000);
+    statusText = '⚠ Save failed: ' + (err?.message || String(err));
+    statusMs = 6000;
   } finally {
     if (overwritesSource) {
       // We let go of the file, so it has to come back either way — it's a different
@@ -2274,15 +2309,22 @@ btnSaveSection.addEventListener('click', async () => {
       video.addEventListener('loadedmetadata', () => {
         video.currentTime = Math.max(0, Math.min(resumeTo, video.duration || 0));
       }, { once: true });
+      if (saved) fileRevisions.set(sourcePath, Date.now());
       await loadFile(sourcePath, wasPlaying);
     }
     document.body.classList.remove('saving');
     btnSaveSection.disabled = false;
+    // Shown only now: the reload above writes the plain filename into this same line, and
+    // used to wipe the result of every save over the source before anyone could read it.
+    const restoreTo = filenameDisplay.textContent || prevName;
+    filenameDisplay.textContent = statusText;
+    setTimeout(() => {
+      if (filenameDisplay.textContent === statusText) filenameDisplay.textContent = restoreTo;
+    }, statusMs);
   }
 });
 
 btnPlay.addEventListener('click', togglePlayPause);
-btnSubtitles.addEventListener('click', toggleSubtitles);
 btnLoop.addEventListener('click', toggleLoop);
 btnSectionLoop.addEventListener('click', toggleSectionLoop);
 btnCrop.addEventListener('click', toggleCrop);
@@ -2303,25 +2345,12 @@ btnClose.addEventListener('click', () => {
   window.videoAPI.close();
 });
 
-btnEditor.addEventListener('click', async () => {
-  if (!editorPath) {
-    await browseAndSetEditor();
-  } else {
-    window.videoAPI.openEditor();
-  }
-});
-
-btnEditor.addEventListener('contextmenu', async (e) => {
-  e.preventDefault();
-  await browseAndSetEditor();
-});
-
 btnFullscreen.addEventListener('click', () => {
   window.videoAPI.toggleFullscreen();
 });
 
 // ==============================
-// Keys & mouse panel (? / F1)
+// Settings & keys panel (? / F1 / the title-bar ? button)
 // ==============================
 const helpPanel    = document.getElementById('help-panel');
 const btnHelp      = document.getElementById('btn-help');
@@ -2697,5 +2726,4 @@ window.videoAPI.onTauriDragDrop((payload) => {
 setPlaybackRate(1);
 syncVolumeControls();
 resetTimeModel();
-updateSubtitleBtn();
 resetFrameMeasurement();

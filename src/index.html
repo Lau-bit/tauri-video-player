@@ -18,6 +18,7 @@
   <div id="titlebar">
     <div id="titlebar-drag"></div>
     <div id="titlebar-controls">
+      <button id="btn-help" title="Settings &amp; keys (? or F1)" aria-label="Settings and keys">?</button>
       <button id="btn-minimize" title="Minimize">&#x2212;</button>
       <button id="btn-maximize" title="Maximize">&#x25A1;</button>
       <button id="btn-close" title="Close">&#x2715;</button>
@@ -69,14 +70,25 @@
       </div>
     </div>
 
-    <!-- Keys & mouse reference (? / F1 / the ? button). The frame ruler carries no
-         tooltips; everything it does is listed here instead. -->
-    <div id="help-panel" role="dialog" aria-label="Keys and mouse" hidden>
+    <!-- Settings + keys & mouse reference (? / F1 / the ? button in the title bar). The
+         frame ruler carries no tooltips; everything it does is listed here instead. -->
+    <div id="help-panel" role="dialog" aria-label="Settings and keys" hidden>
       <div id="help-head">
-        <span>Keys &amp; mouse</span>
+        <span>Settings &amp; keys</span>
         <button id="btn-help-close" aria-label="Close">&#x2715;</button>
       </div>
       <div id="help-body">
+        <section>
+          <h3>Settings</h3>
+          <label class="help-setting">
+            <input type="checkbox" id="set-wheel-zoom">
+            <span>Wheel over the video zooms without <kbd>Ctrl</kbd></span>
+          </label>
+          <label class="help-setting">
+            <input type="number" id="set-pan-hold" min="0" max="1000" step="25">
+            <span>ms hold before a drag pans (<kbd>Ctrl</kbd>+drag pans at once; 0 = off)</span>
+          </label>
+        </section>
         <section>
           <h3>Playback</h3>
           <dl>
@@ -108,7 +120,7 @@
           <h3>Folder</h3>
           <dl>
             <dt><kbd>N</kbd> <kbd>B</kbd></dt><dd>Older / newer video in the folder</dd>
-            <dt><kbd>A</kbd> · Next</dt><dd>Switch to the next video when this one ends</dd>
+            <dt><kbd>A</kbd> · autoplay switch</dt><dd>Switch to the next video when this one ends</dd>
             <dt><kbd>Shift</kbd>+<kbd>A</kbd> · Play</dt><dd>Autoplay switched videos</dd>
           </dl>
         </section>
@@ -117,12 +129,12 @@
           <dl>
             <dt><kbd>F</kbd></dt><dd>Fullscreen</dd>
             <dt><kbd>Shift</kbd>+<kbd>Q</kbd></dt><dd>Hide all UI</dd>
-            <dt><kbd>Ctrl</kbd>+wheel on video</dt><dd>Zoom toward the cursor</dd>
-            <dt>Drag video</dt><dd>Pan while zoomed</dd>
+            <dt><span class="wheel-zoom-ctrl"><kbd>Ctrl</kbd>+</span>wheel on video</dt><dd>Zoom toward the cursor</dd>
+            <dt>Drag video</dt><dd>Pan while zoomed<span class="pan-hold-note"> &mdash; after a <span id="pan-hold-ms">75</span> ms hold; <kbd>Ctrl</kbd>+drag pans at once</span></dd>
             <dt><kbd>C</kbd></dt><dd>Reset zoom / pan</dd>
             <dt><kbd>Z</kbd></dt><dd>Zoom to fill the window</dd>
             <dt><kbd>X</kbd></dt><dd>Re-centre zoom-to-fill</dd>
-            <dt><kbd>S</kbd> · CC</dt><dd>Subtitles (an <code>.srt</code> / <code>.vtt</code> beside the video)</dd>
+            <dt><kbd>S</kbd></dt><dd>Subtitles (an <code>.srt</code> / <code>.vtt</code> beside the video)</dd>
             <dt><kbd>Esc</kbd></dt><dd>Leave fullscreen, then zoom-to-fill, then hidden UI</dd>
             <dt>Double-click title bar</dt><dd>Maximize / restore</dd>
           </dl>
@@ -139,9 +151,8 @@
         <section>
           <h3>Files</h3>
           <dl>
-            <dt>Drop a file · Open</dt><dd>Open a video in this window</dd>
-            <dt>&#x270F; (right-click)</dt><dd>Open in the video editor (set its path)</dd>
-            <dt><kbd>?</kbd> <kbd>F1</kbd></dt><dd>This list</dd>
+            <dt>Drop a file · Open</dt><dd>Open a video in this window &mdash; Open starts in the newest <code>Recordings MM-YYYY</code> folder</dd>
+            <dt><kbd>?</kbd> <kbd>F1</kbd> · title-bar <kbd>?</kbd></dt><dd>This panel</dd>
           </dl>
         </section>
       </div>
@@ -218,14 +229,20 @@
         <button id="btn-crop" class="toggle-btn ab-only" title="Crop the saved A-B clip — drag the box on the video">Crop</button>
         <button id="btn-strip-audio" class="toggle-btn ab-only" title="Strip audio from the saved A-B clip (resets to off on restart)">No Audio</button>
         <button id="btn-save-section" class="toggle-btn ab-only" title="Save A-B section as new file">Save A-B</button>
-        <button id="btn-subtitles" class="toggle-btn" title="No subtitle file found beside this video">CC</button>
-        <button id="btn-auto-switch" class="toggle-btn" title="Auto-switch to next video when current ends (A)">Next</button>
+        <!-- Autoplay-next as the familiar switch: knob shows ❚❚ off (left), ▶ on (right). -->
+        <button id="btn-auto-switch" title="Autoplay: switch to the next video when this one ends (A)" aria-label="Autoplay next video">
+          <span class="autoplay-switch" aria-hidden="true">
+            <span class="autoplay-knob">
+              <svg class="autoplay-play" viewBox="0 0 10 10"><path d="M3.2 1.9 8.2 5l-5 3.1z"></path></svg>
+              <svg class="autoplay-pause" viewBox="0 0 10 10"><path d="M2.6 2h1.7v6H2.6zM5.7 2h1.7v6H5.7z"></path></svg>
+            </span>
+          </span>
+        </button>
         <button id="btn-autoplay-switched" class="toggle-btn" title="Autoplay switched videos (Shift+A)">Play</button>
         <div id="volume-group">
           <button id="btn-mute" title="Mute (M)">&#x1F50A;</button>
           <input type="range" id="volume-bar" min="0" max="100" value="100" step="1">
         </div>
-        <button id="btn-editor" title="Open Video Editor (right-click to set path)">&#x270F;</button>
         <button id="btn-open" title="Open file" aria-label="Open file">
           <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M3.75 6.75h6.1l1.8 2.1h8.6v8.4a2 2 0 0 1-2 2H5.75a2 2 0 0 1-2-2V6.75Z"></path>
@@ -233,7 +250,6 @@
           </svg>
         </button>
         <button id="btn-fullscreen" title="Fullscreen (F)">&#x26F6;</button>
-        <button id="btn-help" class="toggle-btn" title="Keys &amp; mouse (? or F1)" aria-label="Keys and mouse help">?</button>
       </div>
 
     </div>

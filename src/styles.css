@@ -110,6 +110,23 @@ input:focus {
   padding-bottom: 0;
 }
 
+/* Settings & keys: deliberately quiet — dimmer than the window buttons, set apart by a gap. */
+#titlebar-controls #btn-help {
+  font-size: 12px;
+  margin-right: 8px;
+  opacity: 0.5;
+}
+
+#titlebar-controls #btn-help:hover,
+#titlebar-controls #btn-help.active {
+  opacity: 1;
+}
+
+#titlebar-controls #btn-help.active {
+  color: var(--text);
+  background: var(--btn-hover);
+}
+
 #btn-close:hover {
   background: #c42b1c !important;
   color: #fff !important;
@@ -789,6 +806,58 @@ body.section-loop-active #control-bar .ab-only {
   background: var(--accent) !important;
 }
 
+/* Autoplay-next: the pill switch the big video sites use — grey track, knob on the left
+   with ❚❚ when off; knob slides right, turns white and shows ▶ when on. */
+.autoplay-switch {
+  position: relative;
+  width: 30px;
+  height: 12px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.22);
+  transition: background 0.15s;
+}
+
+.autoplay-knob {
+  position: absolute;
+  top: 50%;
+  left: -2px;
+  width: 18px;
+  height: 18px;
+  margin-top: -9px;
+  border-radius: 50%;
+  background: #bdbdbd;
+  color: #1b1b1b;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+  transition: transform 0.15s ease, background 0.15s;
+}
+
+.autoplay-knob svg {
+  width: 10px;
+  height: 10px;
+  fill: currentColor;
+}
+
+.autoplay-play,
+#btn-auto-switch.active .autoplay-pause {
+  display: none;
+}
+
+#btn-auto-switch.active .autoplay-play {
+  display: block;
+}
+
+#btn-auto-switch.active .autoplay-switch {
+  background: rgba(255, 255, 255, 0.45);
+}
+
+#btn-auto-switch.active .autoplay-knob {
+  transform: translateX(14px);
+  background: #fff;
+}
+
 /* ==============================
    Time & Filename Display
 ============================== */
@@ -910,15 +979,6 @@ body.section-loop-active #control-bar .ab-only {
   cursor: pointer;
 }
 
-/* Editor button — dimmed when no path is configured */
-#btn-editor {
-  opacity: 0.45;
-}
-
-#btn-editor.has-editor {
-  opacity: 1;
-}
-
 /* ==============================
    Zoom-to-Fill Mode
 ============================== */
@@ -962,18 +1022,6 @@ body.zoomed.panning #video {
 /* ==============================
    Subtitles
 ============================== */
-/* Dim until a sidecar file is actually found, so the button says whether subtitles
-   exist for this video before it is clicked. */
-#btn-subtitles {
-  opacity: 0.35;
-  pointer-events: none;
-}
-
-#btn-subtitles.has-subtitles {
-  opacity: 1;
-  pointer-events: auto;
-}
-
 video::cue {
   background: rgba(0, 0, 0, 0.72);
   color: #fff;
@@ -989,14 +1037,13 @@ video::cue {
    right-hand end, including Open and Fullscreen — drop controls by priority, so what
    survives at the smallest size is the transport, the clock, mute, open and fullscreen. */
 /* Selectors are prefixed with #control-bar throughout: `#control-bar button` sets
-   `display: flex` at specificity (1,0,1), so a bare `#btn-editor { display: none }` at
+   `display: flex` at specificity (1,0,1), so a bare `#btn-loop { display: none }` at
    (1,0,0) loses the cascade and hides nothing at all. */
 @media (max-width: 900px) {
   #control-bar .speed-bar-wrap { display: none; }
 }
 
 @media (max-width: 780px) {
-  #control-bar #btn-editor,
   #control-bar #btn-autoplay-switched { display: none; }
 }
 
@@ -1011,7 +1058,6 @@ video::cue {
 
 @media (max-width: 540px) {
   #control-bar #btn-section-loop,
-  #control-bar #btn-subtitles,
   #control-bar #btn-speed-reset { display: none; }
   /* A-B editing controls have no room to be usable this small. */
   body.section-loop-active #control-bar .ab-only { display: none; }
@@ -1031,7 +1077,7 @@ video::cue {
 #help-panel {
   position: absolute;
   right: 12px;
-  bottom: 12px;
+  top: 12px;            /* opens under its ? button in the title bar */
   width: 380px;
   max-width: calc(100% - 24px);
   max-height: calc(100% - 24px);
@@ -1118,4 +1164,45 @@ video::cue {
 
 #help-body code {
   border-color: transparent;
+}
+
+.help-setting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  line-height: 1.35;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.help-setting input {
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.help-setting + .help-setting {
+  margin-top: 6px;
+}
+
+.help-setting input[type="number"] {
+  width: 52px;
+  padding: 2px 4px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 3px;
+  color: var(--text);
+  font: inherit;
+  cursor: text;
+}
+
+body.pan-hold-off .pan-hold-note {
+  display: none;
+}
+
+/* "Ctrl+" drops out of the help row when the plain wheel zooms. */
+body.wheel-zoom-free .wheel-zoom-ctrl {
+  display: none;
 }
