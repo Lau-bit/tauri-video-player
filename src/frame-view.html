@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'self';
+             connect-src 'self' ipc: http://ipc.localhost;
+             style-src 'self' 'unsafe-inline';
+             script-src 'self';
+             img-src 'self' data: asset: http://asset.localhost blob:;">
+  <title>Frame</title>
+  <link rel="stylesheet" href="frame-view.css">
+</head>
+<body>
+  <img id="image" draggable="false" alt="">
+
+  <div id="close-zone">
+    <button id="btn-drag" title="Drag to move" aria-label="Drag to move window">&#x2807;&#x2807;</button>
+    <button id="btn-minimize" title="Minimize (M) &#8212; Shift+click: all frames" aria-label="Minimize">&#x2212;</button>
+    <button id="btn-close" title="Close (Esc)" aria-label="Close">&#x2715;</button>
+  </div>
+  <div id="frame-name"></div>
+
+  <div id="context-menu">
+    <div id="menu-title"></div>
+    <button type="button" id="menu-copy">Copy</button>
+    <button type="button" id="menu-on-top" role="menuitemcheckbox" aria-checked="true">Always on top</button>
+    <div class="menu-separator" role="separator"></div>
+    <button type="button" id="menu-minimize">Minimize</button>
+    <button type="button" id="menu-minimize-all">Minimize all frames</button>
+    <div class="menu-separator" role="separator"></div>
+    <button type="button" id="menu-close">Close</button>
+    <button type="button" id="menu-close-all">Close all frames</button>
+  </div>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script src="api.js"></script>
+  <script src="frame-view.js"></script>
+</body>
+</html>

@@ -4186,6 +4186,8 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "video-player-tauri"
 version = "1.0.0"
 dependencies = [
+ "chrono",
+ "png 0.18.1",
  "serde",
  "serde_json",
  "tauri",
@@ -4193,6 +4195,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
  "trash",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

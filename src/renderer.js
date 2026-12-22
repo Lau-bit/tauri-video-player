@@ -163,7 +163,9 @@ function indexInFolder(files, filePath) {
   return exact !== -1 ? exact : files.findIndex((candidate) => samePath(candidate, filePath));
 }
 
-async function loadFile(filePath, forcePlay = false, fromNavigation = false) {
+// `how` is for the viewing log: 'open' / 'next' / 'prev' = the user chose this video,
+// 'auto' = the player did (auto-switch, the reload after a save over the source).
+async function loadFile(filePath, forcePlay = false, fromNavigation = false, how = 'open') {
   if (!filePath) return;
   window.videoAPI.markWindowOccupied().catch(() => {});
   const sequence = ++loadSequence;
@@ -215,6 +217,7 @@ async function loadFile(filePath, forcePlay = false, fromNavigation = false) {
   resetTimeModel();
   clearSubtitles();
   updateTimelineDisplay();
+  loadedHow = how;
   video.src = fileUrl;
   video.load();
   video.playbackRate = state.playbackRate;
@@ -257,6 +260,7 @@ async function loadFile(filePath, forcePlay = false, fromNavigation = false) {
 let lastNavTime = 0;
 let navTargetIndex = -1;      // where the user has asked to be, ahead of what has loaded
 let navTimer = null;
+let navHow = 'next';
 const NAV_INTERVAL = 100; // ms — max 10 items/second
 
 // The rate limit exists so a held key does not thrash the decoder and the filesystem.
@@ -267,13 +271,14 @@ const NAV_INTERVAL = 100; // ms — max 10 items/second
 //     that loaded them, so the advance was swallowed and the player sat paused forever.
 // Coalescing keeps the same delivery rate but never discards a request: the target index
 // moves immediately, and the load catches up.
-function navigateFolder(delta) {
+function navigateFolder(delta, how = delta > 0 ? 'next' : 'prev') {
   if (!state.folderFiles.length) return;
 
   const base = navTargetIndex >= 0 ? navTargetIndex : state.folderIndex;
   const next = clamp(base + delta, 0, state.folderFiles.length - 1);
   if (next === base) return;              // already at the end of the folder
   navTargetIndex = next;
+  navHow = how;
 
   const now = Date.now();
   const wait = NAV_INTERVAL - (now - lastNavTime);
@@ -291,7 +296,7 @@ function flushNavigation() {
   const target = state.folderFiles[navTargetIndex];
   if (!target || samePath(target, state.filePath)) return;
   lastNavTime = Date.now();
-  loadFile(target, false, true);
+  loadFile(target, false, true, navHow);
 }
 
 // ==============================
@@ -864,6 +869,114 @@ async function openFileDialog() {
   const filePath = await window.videoAPI.openFile();
   if (filePath) loadFile(filePath);
 }
+
+// ==============================
+// Popped-out Frames
+// ==============================
+// The frame on screen, in a floating window of its own (frame-view.html) — to look at
+// closely or to hold against others. Which frame it is comes from the picture's own
+// timestamp, not from currentTime, so the same frame is recognised however it was reached
+// and the backend can refuse to open it twice.
+const btnPopFrame     = document.getElementById('btn-pop-frame');
+const btnFramesToggle = document.getElementById('btn-frames-toggle');
+const btnFramesClose  = document.getElementById('btn-frames-close');
+const framesGlyph     = document.getElementById('frames-glyph');
+const framesCount     = document.getElementById('frames-count');
+const frameToast      = document.getElementById('frame-toast');
+
+let frameToastTimer = null;
+function showFrameToast(message) {
+  clearTimeout(frameToastTimer);
+  frameToast.textContent = message;
+  frameToast.classList.add('visible');
+  frameToastTimer = setTimeout(() => frameToast.classList.remove('visible'), 1800);
+}
+
+// Media time of the picture the element is showing, in microseconds.
+function shownFrameTimeUs() {
+  try {
+    const frame = new VideoFrame(video);
+    const { timestamp } = frame;
+    frame.close();
+    return timestamp;
+  } catch {
+    return Math.round((fine.presented ?? video.currentTime) * 1e6);
+  }
+}
+
+// The picture and its timestamp, belonging together: during playback the next frame can
+// arrive between reading one and drawing the other, so the time is read on both sides.
+function grabShownFrame() {
+  const { videoWidth: width, videoHeight: height } = video;
+  const context = new OffscreenCanvas(width, height).getContext('2d', { alpha: false });
+  let timeUs = shownFrameTimeUs();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    context.drawImage(video, 0, 0, width, height);
+    const after = shownFrameTimeUs();
+    if (after === timeUs) break;
+    timeUs = after;
+  }
+  return { rgba: context.getImageData(0, 0, width, height).data, width, height, timeUs };
+}
+
+async function popOutFrame() {
+  if (!state.filePath || !video.videoWidth || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+    showFrameToast('No frame to pop out');
+    return;
+  }
+  // Everything about this frame is read before the first await; playback moves on.
+  const filePath = state.filePath;
+  const { rgba, width, height, timeUs } = grabShownFrame();
+  const index = frameAt(timeUs / 1e6);
+  const name = `F ${fineHasTable() ? '' : '~'}${index} · ` +
+    formatPreciseTime(frameStart(index) - state.timeOrigin);
+
+  let label = null;
+  try {
+    const claim = await window.videoAPI.claimFrame(filePath, timeUs, {
+      name,
+      fileName: filePath.split(/[\\/]/).pop(),
+      width,
+      height,
+    });
+    if (claim.status === 'alreadyOut') {
+      showFrameToast(`${name} is already popped out`);
+      return;
+    }
+    if (claim.status === 'full') {
+      showFrameToast(`All ${claim.max} frame windows are in use — close one first`);
+      return;
+    }
+    label = claim.label;
+    await window.videoAPI.openFrame(label, new Uint8Array(rgba.buffer));
+  } catch (error) {
+    console.error('[video-player] pop out frame:', error);
+    showFrameToast('Could not pop out this frame');
+    if (label) window.videoAPI.releaseFrame(label).catch(() => {});
+  }
+}
+
+// Frames are shared by all player windows, and so are these two buttons and the limit.
+function updateFrameButtons({ count, visible, max }) {
+  const restore = visible === 0;
+  document.body.classList.toggle('has-frames', count > 0);
+  framesGlyph.textContent = restore ? '\u29C9' : '\u2212';   // ⧉ / −
+  framesCount.textContent = `${count}/${max}`;
+  btnFramesToggle.classList.toggle('all-minimized', restore);
+  btnFramesToggle.classList.toggle('full', count >= max);
+  btnFramesToggle.title = `${restore ? 'Bring back' : 'Minimize'} all frames (Shift+E) — ` +
+    `${count} of ${max} popped out`;
+  btnFramesToggle.setAttribute('aria-label', btnFramesToggle.title);
+  document.getElementById('frames-max').textContent = max;
+}
+
+btnPopFrame.addEventListener('click', popOutFrame);
+btnFramesToggle.addEventListener('click', () => window.videoAPI.toggleFramesMinimized());
+btnFramesClose.addEventListener('click', () => window.videoAPI.closeAllFrames());
+window.videoAPI.onFramesChanged(updateFrameButtons)
+  .then(() => window.videoAPI.framesState())
+  .then(updateFrameButtons)
+  .catch((error) => console.error('[video-player] frames state:', error));
 
 // ==============================
 // Passive / Minimized State
@@ -1775,6 +1888,35 @@ function toggleSubtitles() {
 }
 
 // ==============================
+// Viewing log
+// ==============================
+// Reported from the element's own events, so a video counts from when it is on screen. A
+// transcoded copy is reported as the file it was made from.
+let loadedHow = 'open';
+let zoomLogged = false;
+
+function logPlayback() {
+  if (!video.src) return;
+  window.videoAPI.viewLogPlayback({
+    playing: !video.paused && !video.ended,
+    position: video.currentTime,
+    rate: video.playbackRate,
+    duration: isFinite(video.duration) ? video.duration : null,
+  });
+}
+video.addEventListener('loadeddata', () => {
+  zoomLogged = false;
+  window.videoAPI.viewLogVideo(state.filePath, loadedHow);
+  logPlayback();
+});
+for (const type of ['play', 'pause', 'ended', 'seeked', 'ratechange']) {
+  video.addEventListener(type, logPlayback);
+}
+video.addEventListener('error', () => {
+  if (video.error) window.videoAPI.viewLogVideo(null, 'auto');
+});
+
+// ==============================
 // Video Event Listeners
 // ==============================
 video.addEventListener('play', () => {
@@ -1827,7 +1969,7 @@ video.addEventListener('ended', () => {
     return;
   }
   if (state.autoSwitch) {
-    navigateFolder(1);
+    navigateFolder(1, 'auto');
   }
 });
 
@@ -2184,6 +2326,10 @@ playerContainer.addEventListener('wheel', (e) => {
   // deltaMode 1 = lines (rare on Windows); normalise to roughly pixels.
   const delta = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
   zoomAt(Math.exp(-delta * 0.0015), e.clientX, e.clientY);
+  if (delta < 0 && !zoomLogged) {
+    zoomLogged = true;
+    window.videoAPI.viewLogZoomed();
+  }
 }, { passive: false });
 
 // ==============================
@@ -2280,6 +2426,7 @@ btnSaveSection.addEventListener('click', async () => {
     video.pause();
     video.removeAttribute('src');
     video.load(); // drops WebView2's handle on the file about to be replaced
+    window.videoAPI.viewLogVideo(null, 'auto');   // what comes back is a different video
   }
 
   try {
@@ -2310,7 +2457,7 @@ btnSaveSection.addEventListener('click', async () => {
         video.currentTime = Math.max(0, Math.min(resumeTo, video.duration || 0));
       }, { once: true });
       if (saved) fileRevisions.set(sourcePath, Date.now());
-      await loadFile(sourcePath, wasPlaying);
+      await loadFile(sourcePath, wasPlaying, false, 'auto');
     }
     document.body.classList.remove('saving');
     btnSaveSection.disabled = false;
@@ -2440,6 +2587,16 @@ document.addEventListener('keydown', async (e) => {
     case (e.key === 'g' || e.key === 'G') && !e.ctrlKey && !e.metaKey: {
       e.preventDefault();
       openFineGoto();
+      break;
+    }
+
+    // E = pop the frame out, Shift+E = minimize / restore all frames. Not on key repeat:
+    // holding E during playback would fill every slot.
+    case (e.key === 'e' || e.key === 'E') && !e.ctrlKey && !e.metaKey: {
+      e.preventDefault();
+      if (e.repeat) break;
+      if (e.shiftKey) window.videoAPI.toggleFramesMinimized();
+      else popOutFrame();
       break;
     }
 

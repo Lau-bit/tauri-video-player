@@ -109,6 +109,29 @@ window.videoAPI = {
   // Every frame's presentation time (ffprobe), for the precision seek layer.
   probeFrames: filePath => invoke('probe_frames', { filePath }),
 
+  // Popped-out frames. Claim first (is it already out? is there room?), then either send
+  // its pixels to the claimed slot or give the slot back.
+  claimFrame: (filePath, timeUs, picture) => invoke('frame_claim', { filePath, timeUs, picture }),
+  openFrame: (label, rgba) => invoke('frame_open', rgba, { headers: { 'x-frame-label': label } }),
+  releaseFrame: label => invoke('frame_release', { label }),
+  framesState: () => invoke('frames_state'),
+  onFramesChanged: callback => listenHere('frames-changed', event => callback(event.payload)),
+  toggleFramesMinimized: () => invoke('frames_toggle_minimized'),
+  closeAllFrames: () => invoke('frames_close_all'),
+  // Asked by a frame window about itself (frame-view.js).
+  frameInfo: () => invoke('frame_info'),
+  copyFrame: () => invoke('frame_copy', { label: windowLabel }),
+  minimizeFrame: () => invoke('frame_minimize'),
+  onFrameFlash: callback => listenHere('frame-flash', () => callback()),
+  framesOnTop: () => invoke('frames_on_top'),
+  toggleFramesOnTop: () => invoke('frames_toggle_on_top'),
+
+  // Viewing log (src-tauri/src/view_log.rs). Never worth an error in the user's face.
+  viewLogVideo: (path, how) => invoke('view_log_video', { path, how }).catch(() => {}),
+  viewLogPlayback: playback => invoke('view_log_playback', { playback }).catch(() => {}),
+  viewLogFrame: () => invoke('view_log_frame').catch(() => {}),
+  viewLogZoomed: () => invoke('view_log_zoomed').catch(() => {}),
+
   onMinimizeChange: callback => {
     let unlisten = null;
     listenHere('window-minimize-changed', event => callback(event.payload)).then(fn => {

@@ -24,6 +24,12 @@ Minimalist desktop video player built with Tauri 2 and vanilla HTML/CSS/JS. Dark
   - every frame's real timestamp comes from `ffprobe`, so frame N is exact — including
     variable-frame-rate recordings — and each landing is checked against the frame
     actually presented. Without ffprobe it falls back to a rate grid and says `~`
+- **Popped-out frames** — `E` or the pop-out button opens the frame on screen in its own
+  floating window, for a closer look or side-by-side comparison. Frames line up beside the
+  player, leave the focus on it, and open at full resolution. A frame already out is raised
+  instead of opened twice; at most 16 at once (all player windows together). The counter
+  button (`Shift+E`) minimizes them all / brings them back, `✕` closes them all, and they
+  close with the player window they came from
 - Sidecar subtitles — a `.srt` / `.vtt` beside the video (`Clip.srt`, `Clip.en.vtt`), toggled with `S`
 - Zoom and pan — `Ctrl`+wheel zooms toward the cursor (up to 20×), drag to pan, `C` resets
 - Zoom-to-fill mode with mouse panning
@@ -60,6 +66,8 @@ npm run check      # syntax-check the JS files
 | `Ctrl+Shift+←` / `Ctrl+Shift+→` | Precision: 10 frames back / forward |
 | `G` | Precision: go to a frame or time |
 | `P` | Precision seek bar on / off — same as the Frame button (remembered) |
+| `E` | Pop out the frame on screen |
+| `Shift+E` | Minimize all popped-out frames / bring them back |
 | `S` | Toggle subtitles (when a sidecar file exists) |
 | `Ctrl`+wheel / drag | Zoom toward the cursor / pan while zoomed |
 | `C` | Reset zoom and pan |
@@ -86,11 +94,14 @@ src/
   styles.css      # All styling — dark theme, layout, controls
   api.js          # window.videoAPI — thin wrapper over Tauri invoke/listen calls
   renderer.js     # All UI logic — playback, seek, drag-drop, keyboard shortcuts
+  frame-view.*    # The page of a popped-out frame window
 
 src-tauri/
   src/
     lib.rs        # All Tauri commands — folder listing, ffmpeg transcode,
                   # codec detection (MP4 box parser), settings, window ops
+    frames.rs     # Popped-out frame windows — claiming, placement, minimize/close all
+    clipboard.rs  # Copying a frame as an image
     main.rs       # Tauri entry point (calls lib::run)
   tauri.conf.json # App config — window size, CSP, asset protocol
   Cargo.toml      # Rust dependencies
@@ -132,3 +143,9 @@ do not know them:
 - **`Get-Process().MainWindowHandle` may return the single-instance plugin's hidden
   `<identifier>-sic` message window**, not the real one — worth knowing when scripting
   against the app. Match on the `Tauri Window` class instead.
+
+## Viewing log
+
+How long each video and popped-out frame was visible on screen is appended to
+`%USERPROFILE%\media-views\views-video-player-YYYY-MM.jsonl` (rules: `src-tauri/src/view_log.rs`,
+fields: `README.md` in that folder). Set `MEDIA_VIEW_LOG_DIR` to log somewhere else in tests.

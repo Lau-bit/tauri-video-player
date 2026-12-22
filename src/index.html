@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy"
     content="default-src 'self';
+             connect-src 'self' ipc: http://ipc.localhost;
              style-src 'self' 'unsafe-inline';
              script-src 'self';
              media-src 'self' asset: http://asset.localhost blob:;
@@ -28,8 +29,12 @@
   <!-- Main player area -->
   <div id="player-container">
 
-    <!-- The video element — no native controls -->
-    <video id="video" preload="metadata"></video>
+    <!-- The video element — no native controls. crossorigin: files come from the asset
+         protocol, another origin, and popping a frame out reads the pixels back. -->
+    <video id="video" preload="metadata" crossorigin="anonymous"></video>
+
+    <!-- Why a frame did not pop out (over the video, so it shows with the UI hidden too) -->
+    <div id="frame-toast" role="status" aria-live="polite"></div>
 
     <!-- Crop overlay (shown while framing an A-B crop) -->
     <div id="crop-overlay" aria-hidden="true">
@@ -114,6 +119,15 @@
             <dt>Wheel on either bar</dt><dd>&plusmn;1 frame (<kbd>Shift</kbd> &times;10)</dd>
             <dt><kbd>Ctrl</kbd>+wheel on either bar</dt><dd>Zoom the ruler</dd>
             <dt>Readout</dt><dd><code>F 42</code> = frame index from 0; <code>~</code> = approximate (no frame table); <code>VFR</code> = variable frame rate, still indexed exactly</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Popped-out frames</h3>
+          <dl>
+            <dt><kbd>E</kbd> · pop-out button</dt><dd>Open the frame on screen in its own floating window &mdash; each frame once, up to <span id="frames-max">16</span> at a time</dd>
+            <dt><kbd>Shift</kbd>+<kbd>E</kbd> · counter button</dt><dd>Minimize all frames / bring them back</dd>
+            <dt>&#x2715; beside the counter</dt><dd>Close all frames</dd>
+            <dt>In a frame window</dt><dd>Wheel zooms, drag pans, <kbd>C</kbd> resets; drag its edge to move it; <kbd>Ctrl</kbd>+<kbd>C</kbd> copies; <kbd>M</kbd> minimizes; <kbd>Esc</kbd> or double-click closes; right-click for more</dd>
           </dl>
         </section>
         <section>
@@ -224,6 +238,16 @@
           <button id="btn-speed-up" title="Speed up (Ctrl+↑ / ])">+</button>
         </div>
         <button id="btn-fine-seek" class="toggle-btn" title="Frame-accurate seek bar, shown while paused (P)">Frame</button>
+        <div id="frames-group">
+          <button id="btn-pop-frame" title="Pop out this frame (E)" aria-label="Pop out this frame">
+            <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M10 5.25H5.75a2 2 0 0 0-2 2v9.5a2 2 0 0 0 2 2h12.5a2 2 0 0 0 2-2V14"></path>
+              <path d="M14.25 3.75h6v6M20 4l-8 8"></path>
+            </svg>
+          </button>
+          <button id="btn-frames-toggle"><span id="frames-glyph"></span><span id="frames-count"></span></button>
+          <button id="btn-frames-close" title="Close all frames" aria-label="Close all frames">&#x2715;</button>
+        </div>
         <button id="btn-loop" class="toggle-btn" title="Loop (L)">Loop</button>
         <button id="btn-section-loop" class="toggle-btn" title="Loop section A-B — drag markers on seekbar to set range">A-B</button>
         <button id="btn-crop" class="toggle-btn ab-only" title="Crop the saved A-B clip — drag the box on the video">Crop</button>

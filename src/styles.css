@@ -794,6 +794,72 @@ body.section-loop-active #control-bar .ab-only {
   display: flex;
 }
 
+/* Popped-out frames: the pop-out button, and — once any are out — minimize/restore-all
+   with the count, and close-all. */
+#frames-group {
+  display: flex;
+  align-items: center;
+}
+
+#control-bar #btn-frames-toggle,
+#control-bar #btn-frames-close {
+  display: none;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+body.has-frames #control-bar #btn-frames-toggle,
+body.has-frames #control-bar #btn-frames-close {
+  display: flex;
+}
+
+#control-bar #btn-frames-toggle {
+  gap: 4px;
+  padding: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+#control-bar #btn-frames-close {
+  min-width: 22px;
+  padding: 5px;
+}
+
+#control-bar #btn-frames-toggle:hover,
+#control-bar #btn-frames-close:hover,
+#control-bar #btn-frames-toggle.all-minimized {
+  color: var(--text);
+}
+
+#control-bar #btn-frames-toggle.full #frames-count {
+  color: #e0a030;
+}
+
+#frames-glyph {
+  width: 10px;
+  text-align: center;
+}
+
+#frame-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(20, 20, 20, 0.92);
+  color: var(--text);
+  font-size: 12px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s;
+  z-index: 55;
+}
+
+#frame-toast.visible {
+  opacity: 1;
+}
+
 /* Toggle buttons — lit up when active */
 .toggle-btn {
   color: var(--text-muted) !important;
@@ -1039,15 +1105,15 @@ video::cue {
 /* Selectors are prefixed with #control-bar throughout: `#control-bar button` sets
    `display: flex` at specificity (1,0,1), so a bare `#btn-loop { display: none }` at
    (1,0,0) loses the cascade and hides nothing at all. */
-@media (max-width: 900px) {
+@media (max-width: 930px) {
   #control-bar .speed-bar-wrap { display: none; }
 }
 
-@media (max-width: 780px) {
+@media (max-width: 810px) {
   #control-bar #btn-autoplay-switched { display: none; }
 }
 
-@media (max-width: 660px) {
+@media (max-width: 720px) {
   #control-bar #btn-auto-switch,
   #control-bar #btn-fine-seek,
   #control-bar #btn-loop,
@@ -1063,6 +1129,53 @@ video::cue {
   body.section-loop-active #control-bar .ab-only { display: none; }
   #control-bar .ctrl-center { display: none; }
   #control-bar #volume-bar { display: none; }
+}
+
+/* The two extra buttons shown while frames are out take ~80px, so the same controls give
+   way that much earlier. At the very smallest sizes the keys (E, Shift+E) remain. */
+@media (max-width: 1010px) {
+  body.has-frames #control-bar .speed-bar-wrap { display: none; }
+}
+
+@media (max-width: 890px) {
+  body.has-frames #control-bar #btn-autoplay-switched { display: none; }
+}
+
+@media (max-width: 800px) {
+  body.has-frames #control-bar #btn-auto-switch,
+  body.has-frames #control-bar #btn-fine-seek,
+  body.has-frames #control-bar #btn-loop,
+  body.has-frames #control-bar #btn-speed-down,
+  body.has-frames #control-bar #btn-speed-up { display: none; }
+}
+
+/* A-B editing brings three buttons of its own; without this they pushed Open and
+   Fullscreen off the right edge of any window under ~1000px. */
+@media (max-width: 1090px) {
+  body.section-loop-active #control-bar .speed-bar-wrap { display: none; }
+}
+
+@media (max-width: 995px) {
+  body.section-loop-active #control-bar #btn-autoplay-switched,
+  body.section-loop-active #control-bar #btn-auto-switch,
+  body.section-loop-active #control-bar #btn-fine-seek,
+  body.section-loop-active #control-bar #btn-loop,
+  body.section-loop-active #control-bar #btn-speed-down,
+  body.section-loop-active #control-bar #btn-speed-up { display: none; }
+}
+
+@media (max-width: 590px) {
+  body.has-frames #control-bar #btn-section-loop,
+  body.has-frames #control-bar #btn-speed-reset { display: none; }
+}
+
+@media (max-width: 430px) {
+  body.has-frames #control-bar #btn-frames-toggle,
+  body.has-frames #control-bar #btn-frames-close { display: none; }
+}
+
+@media (max-width: 350px) {
+  #control-bar #btn-pop-frame { display: none; }
 }
 
 /* ==============================

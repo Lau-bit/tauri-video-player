@@ -567,3 +567,111 @@ fn open_dialog_starts_in_newest_recordings_month_by_name() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&empty);
 }
+
+// ==============================
+// Popped-out frames
+// ==============================
+
+mod popped_frames {
+    use super::super::frames::{place_frame, Claim, FrameBook, FrameKey, FramePicture, Rect, MAX_FRAMES};
+
+    const WORK: Rect = Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1400.0 };
+    const SECOND: Rect = Rect { x: 2560.0, y: 0.0, w: 1920.0, h: 1040.0 };
+    const PLAYER: Rect = Rect { x: 100.0, y: 100.0, w: 1280.0, h: 817.0 };
+    const HD: (f64, f64) = (1920.0, 1080.0);
+
+    fn key(path: &str, time_us: i64) -> FrameKey {
+        FrameKey { path: path.into(), modified: None, time_us }
+    }
+
+    fn inside(work: &Rect, rect: &Rect) -> bool {
+        rect.x >= work.x
+            && rect.y >= work.y
+            && rect.right() <= work.right()
+            && rect.bottom() <= work.bottom()
+    }
+
+    #[test]
+    fn one_frame_is_only_ever_out_once() {
+        let mut book = FrameBook::default();
+        let Claim::New(first) = book.claim(key("a", 40_000), "main", FramePicture::default()) else { panic!() };
+        // Rounding noise, and another player window showing the same file.
+        assert_eq!(book.claim(key("a", 40_001), "player-1", FramePicture::default()), Claim::AlreadyOut(first.clone()));
+        // The next frame, and the same time in another file, are other frames.
+        assert!(matches!(book.claim(key("a", 56_667), "main", FramePicture::default()), Claim::New(_)));
+        assert!(matches!(book.claim(key("b", 40_000), "main", FramePicture::default()), Claim::New(_)));
+        // Closed, it can come out again — under a new label.
+        book.remove(&first);
+        assert!(matches!(book.claim(key("a", 40_000), "main", FramePicture::default()), Claim::New(l) if l != first));
+    }
+
+    #[test]
+    fn a_rewritten_file_has_new_frames() {
+        let mut book = FrameBook::default();
+        let old = FrameKey { modified: Some(std::time::UNIX_EPOCH), ..key("a", 0) };
+        assert!(matches!(book.claim(old, "main", FramePicture::default()), Claim::New(_)));
+        let new = FrameKey { modified: Some(std::time::SystemTime::now()), ..key("a", 0) };
+        assert!(matches!(book.claim(new, "main", FramePicture::default()), Claim::New(_)));
+    }
+
+    #[test]
+    fn path_spelling_does_not_make_a_second_frame() {
+        let a = FrameKey::new("C:\\Clips\\A.mp4", 5);
+        let b = FrameKey::new("c:/clips/a.MP4", 5);
+        assert_eq!(a.path, b.path);
+    }
+
+    #[test]
+    fn the_limit_holds_and_a_duplicate_is_still_found_at_it() {
+        let mut book = FrameBook::default();
+        for i in 0..MAX_FRAMES as i64 {
+            assert!(matches!(book.claim(key("a", i * 33_333), "main", FramePicture::default()), Claim::New(_)));
+        }
+        assert_eq!(book.claim(key("a", 9_999_999), "main", FramePicture::default()), Claim::Full);
+        assert!(matches!(book.claim(key("a", 33_333), "main", FramePicture::default()), Claim::AlreadyOut(_)));
+    }
+
+    #[test]
+    fn frames_line_up_at_one_size_without_covering_anything() {
+        let mut taken: Vec<Rect> = Vec::new();
+        for _ in 0..4 {
+            let rect = place_frame(Some(PLAYER), &[WORK, SECOND], &taken, HD).unwrap();
+            assert!(inside(&WORK, &rect) || inside(&SECOND, &rect), "off screen: {rect:?}");
+            assert_eq!(rect.overlap(&PLAYER), 0.0, "covers the player: {rect:?}");
+            assert!(taken.iter().all(|t| t.overlap(&rect) == 0.0), "covers a frame: {rect:?}");
+            assert!((rect.w / rect.h - 16.0 / 9.0).abs() < 0.01);
+            taken.push(rect);
+        }
+        assert!(inside(&WORK, &taken[0]), "the first opens on the player's monitor");
+        assert!((taken[0].w - taken[1].w).abs() < 1.0 && (taken[1].w - taken[2].w).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_full_screen_still_takes_every_frame_and_spreads_them() {
+        let maximized = Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1400.0 };
+        let mut taken: Vec<Rect> = Vec::new();
+        for _ in 0..MAX_FRAMES {
+            let rect = place_frame(Some(maximized), &[WORK], &taken, HD).unwrap();
+            assert!(inside(&WORK, &rect));
+            assert!(!taken.contains(&rect), "exactly on top of another frame");
+            taken.push(rect);
+        }
+    }
+
+    #[test]
+    fn a_small_frame_is_not_blown_up_and_a_tall_one_fits() {
+        let small = place_frame(Some(PLAYER), &[WORK], &[], (320.0, 240.0)).unwrap();
+        assert_eq!((small.w, small.h), (320.0, 240.0));
+        let tall = place_frame(Some(PLAYER), &[WORK], &[], (1080.0, 1920.0)).unwrap();
+        assert!(inside(&WORK, &tall) && (tall.w / tall.h - 9.0 / 16.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_png_survives_the_trip_to_the_clipboard_bitmap() {
+        use super::super::{clipboard::dibv5_from_png, frames::encode_png};
+        // 2x1: red, blue. The bitmap is BGRA after its 124-byte header.
+        let png = encode_png(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]).unwrap();
+        assert_eq!(dibv5_from_png(&png).unwrap()[124..], [0, 0, 255, 255, 255, 0, 0, 255]);
+        assert!(encode_png(2, 2, &[0; 4]).is_err(), "too few pixels");
+    }
+}

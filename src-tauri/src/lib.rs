@@ -14,6 +14,9 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder};
 
+mod clipboard;
+mod frames;
+mod view_log;
 #[cfg(test)]
 mod tests;
 
@@ -72,6 +75,16 @@ struct FolderCacheEntry {
 struct Settings {
     auto_switch: Option<bool>,
     autoplay_switched: Option<bool>,
+    /// Popped-out frames stay above other windows. On unless turned off.
+    frames_on_top: Option<bool>,
+}
+
+/// A window waiting to be built by `drain_open_requests`.
+enum WindowRequest {
+    /// An external open: a second launch, with the file it was given.
+    Player(Option<String>),
+    /// A popped-out frame, by the label of its claimed slot.
+    Frame(String),
 }
 
 /// Everything below that is per-window is keyed by window label. Every player window runs
@@ -88,8 +101,10 @@ struct AppState {
     temp_files: Mutex<HashMap<String, HashSet<PathBuf>>>,
     /// Which windows can take an external open, and what each is waiting to open.
     windows: Mutex<WindowBook>,
-    /// External opens (second launches) not yet turned into a window.
-    open_requests: Mutex<VecDeque<Option<String>>>,
+    /// External opens and popped-out frames not yet turned into a window.
+    open_requests: Mutex<VecDeque<WindowRequest>>,
+    /// The popped-out frame windows (see `frames`).
+    frames: Mutex<frames::FrameBook>,
     /// Set at the end of `setup`. Until then the main window's own webview may still be
     /// under construction, and a build now would nest inside it (see `request_open`).
     ready_for_windows: AtomicBool,
@@ -803,7 +818,7 @@ fn request_open(app: &AppHandle, file: Option<String>) {
     }
 
     match state.open_requests.lock() {
-        Ok(mut requests) => requests.push_back(file),
+        Ok(mut requests) => requests.push_back(WindowRequest::Player(file)),
         Err(_) => return,
     }
 
@@ -828,13 +843,16 @@ fn drain_open_requests(app: &AppHandle) {
         if state.building_window.swap(true, Ordering::SeqCst) {
             return;
         }
-        while let Some(file) = state
+        while let Some(request) = state
             .open_requests
             .lock()
             .ok()
             .and_then(|mut requests| requests.pop_front())
         {
-            open_in_player_window(app, file);
+            match request {
+                WindowRequest::Player(file) => open_in_player_window(app, file),
+                WindowRequest::Frame(label) => frames::create_frame_window(app, &label),
+            }
         }
         state.building_window.store(false, Ordering::SeqCst);
 
@@ -863,7 +881,11 @@ fn open_in_player_window(app: &AppHandle, file: Option<String>) {
 }
 
 fn claim_empty_window(app: &AppHandle, file: Option<&str>) -> Option<String> {
-    let mut labels: Vec<String> = app.webview_windows().into_keys().collect();
+    let mut labels: Vec<String> = app
+        .webview_windows()
+        .into_keys()
+        .filter(|label| !frames::is_frame_label(label))
+        .collect();
     labels.sort();
 
     let state = app.state::<AppState>();
@@ -1000,6 +1022,7 @@ fn forget_window(app: &AppHandle, label: &str) {
     let state = app.state::<AppState>();
     kill_transcode(&state, label);
     kill_frame_probe(&state, label);
+    frames::forget(app, label);
     let paths = state
         .temp_files
         .lock()
@@ -1045,6 +1068,7 @@ fn spawn_minimize_watcher() {
 /// Main thread only.
 fn poll_minimized_windows(app: &AppHandle) {
     let state = app.state::<AppState>();
+    let mut frames_changed = false;
     for (label, window) in app.webview_windows() {
         let Some(is_minimized) = window_is_minimized(&window) else {
             continue;
@@ -1056,9 +1080,15 @@ fn poll_minimized_windows(app: &AppHandle) {
                 last.insert(label.clone(), is_minimized).unwrap_or(false) != is_minimized
             })
             .unwrap_or(false);
-        if changed {
+        if changed && frames::is_frame_label(&label) {
+            frames_changed = true;
+        } else if changed {
             let _ = app.emit_to(label.as_str(), "window-minimize-changed", is_minimized);
         }
+    }
+    // A frame minimized or restored from the taskbar flips the player's minimize-all button.
+    if frames_changed {
+        frames::broadcast(app);
     }
 }
 
@@ -1693,6 +1723,44 @@ fn window_is_fullscreen(window: WebviewWindow) -> Result<bool, String> {
     window.is_fullscreen().map_err(|error| error.to_string())
 }
 
+// The viewing log (view_log.rs): how long each video, and each popped-out frame, is really
+// visible. Only plain values cross into it, never a Tauri handle (see `APP`).
+
+/// A player window displays `path`, or nothing worth logging when it is None.
+#[tauri::command]
+fn view_log_video(window: WebviewWindow, path: Option<String>, how: String) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        let path = path.map(|path| PathBuf::from(path.replace('/', "\\")));
+        view_log::show_video(window.label(), hwnd.0 as isize, path, &how);
+    }
+    #[cfg(not(windows))]
+    let _ = (window, path, how);
+}
+
+#[tauri::command]
+fn view_log_playback(window: WebviewWindow, playback: view_log::Playback) {
+    view_log::playback(window.label(), playback);
+}
+
+/// A frame window's still has loaded.
+#[tauri::command]
+fn view_log_frame(app: AppHandle, window: WebviewWindow) {
+    #[cfg(windows)]
+    if let (Ok(hwnd), Some((path, seconds))) =
+        (window.hwnd(), frames::source_of(&app, window.label()))
+    {
+        view_log::show_frame(window.label(), hwnd.0 as isize, path, seconds);
+    }
+    #[cfg(not(windows))]
+    let _ = (app, window);
+}
+
+#[tauri::command]
+fn view_log_zoomed(window: WebviewWindow) {
+    view_log::zoomed(window.label());
+}
+
 #[tauri::command]
 fn window_minimize(window: WebviewWindow) -> Result<(), String> {
     window.minimize().map_err(|error| error.to_string())
@@ -1734,6 +1802,9 @@ pub fn run() {
     let context = tauri::generate_context!();
     let_running_instance_take_foreground(&context.config().identifier);
 
+    // Before the builder: a page can call in while windows are still being created.
+    view_log::start("video-player");
+
     let state = AppState::default();
 
     // Seed the double-launch dedupe with this process's own file, and do it here rather
@@ -1764,6 +1835,7 @@ pub fn run() {
             // below, so a handover that found it unset is still picked up by that drain.
             let _ = APP.set(app.handle().clone());
             spawn_minimize_watcher();
+            frames::sweep_leftovers();
 
             if let Some(window) = app.get_webview_window("main") {
                 // Launched with a file: that is the main window's video, so an external
@@ -1791,6 +1863,17 @@ pub fn run() {
             get_autoplay_switched,
             get_codec_info,
             default_open_dir,
+            frames::frame_claim,
+            frames::frame_copy,
+            frames::frame_info,
+            frames::frame_minimize,
+            frames::frame_open,
+            frames::frame_release,
+            frames::frames_close_all,
+            frames::frames_on_top,
+            frames::frames_state,
+            frames::frames_toggle_minimized,
+            frames::frames_toggle_on_top,
             get_folder_files,
             get_subtitles,
             mark_window_occupied,
@@ -1799,6 +1882,10 @@ pub fn run() {
             transcode_file,
             save_section,
             is_same_video_file,
+            view_log_frame,
+            view_log_playback,
+            view_log_video,
+            view_log_zoomed,
             window_close,
             window_is_fullscreen,
             window_is_maximized,
@@ -1859,6 +1946,11 @@ pub fn run() {
             }
             _ => {}
         })
-        .run(context)
-        .expect("error while running tauri application");
+        .build(context)
+        .expect("error while running tauri application")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                view_log::finish();
+            }
+        });
 }

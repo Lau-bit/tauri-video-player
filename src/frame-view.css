@@ -1,0 +1,203 @@
+/* A popped-out frame. Same look as the floating image windows of clipboard-manager-tauri. */
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #0b0b0b;
+  color: #ddd;
+  font: 12px/1.4 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+body.load-error::before {
+  content: "Could not load this frame";
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+body.load-error #image {
+  visibility: hidden;
+}
+
+#image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  transform-origin: 0 0;
+  -webkit-user-drag: none;
+}
+
+#image.pixelated {
+  image-rendering: pixelated;
+}
+
+/* "This one": the frame asked for is already out. */
+body.flash::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 4px solid #0078d4;
+  pointer-events: none;
+  animation: flash 0.9s ease-out forwards;
+}
+
+@keyframes flash {
+  0%, 55% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+#close-zone {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 170px;
+  max-width: 100%;
+  height: 64px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 6px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+#close-zone:hover,
+#close-zone.keep-visible {
+  opacity: 1;
+}
+
+#close-zone button {
+  width: 26px;
+  height: 26px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 4px;
+  background: rgba(20, 20, 20, 0.85);
+  color: #eee;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+#close-zone button:hover {
+  background: rgba(60, 60, 60, 0.95);
+  border-color: rgba(255, 255, 255, 0.45);
+  color: #fff;
+}
+
+#close-zone #btn-close:hover {
+  background: #c42b1c;
+  border-color: #c42b1c;
+}
+
+#close-zone #btn-drag {
+  cursor: move;
+  letter-spacing: -2px;
+  line-height: 1;
+}
+
+/* Which frame this is — with the corner controls, so the picture is otherwise bare. */
+#frame-name,
+#toast {
+  position: absolute;
+  bottom: 8px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: rgba(20, 20, 20, 0.85);
+  color: #eee;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+#frame-name {
+  left: 8px;
+}
+
+#close-zone:hover ~ #frame-name,
+#close-zone.keep-visible ~ #frame-name {
+  opacity: 1;
+}
+
+#toast {
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+#toast.visible {
+  opacity: 1;
+}
+
+#context-menu {
+  position: fixed;
+  display: none;
+  flex-direction: column;
+  min-width: 170px;
+  max-width: calc(100% - 8px);
+  max-height: calc(100% - 8px);
+  overflow-y: auto;
+  background: #1a1a1a;
+  border: 1px solid #2a2a2a;
+  border-radius: 6px;
+  padding: 4px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+  z-index: 10;
+}
+
+#context-menu.open {
+  display: flex;
+}
+
+#menu-title {
+  max-width: 260px;
+  padding: 4px 10px 5px;
+  color: #888;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.menu-separator {
+  height: 1px;
+  margin: 3px 6px;
+  background: #2c2c2c;
+  flex-shrink: 0;
+}
+
+#context-menu button {
+  position: relative;
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: #ccc;
+  text-align: left;
+  font: inherit;
+  padding: 5px 10px 5px 24px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+#context-menu button:hover {
+  background: #272727;
+  color: #fff;
+}
+
+#menu-on-top[aria-checked="true"]::before {
+  content: "\2713";
+  position: absolute;
+  left: 8px;
+}
