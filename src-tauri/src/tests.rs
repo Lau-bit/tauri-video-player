@@ -675,3 +675,16 @@ mod popped_frames {
         assert!(encode_png(2, 2, &[0; 4]).is_err(), "too few pixels");
     }
 }
+
+/// Bytes as a real ffmpeg 7 run on Windows writes them: header lines end in \r\n, progress
+/// lines in a bare \r.
+#[test]
+fn transcode_progress_moves_while_ffmpeg_runs() {
+    let log = b"Input #0, avi, from 'old.avi':\r\n  Duration: 00:00:08.00, start: 0.000000, \
+bitrate: 700 kb/s\r\nframe=0 fps=0.0 time=N/A speed=N/A\r\
+frame=50 fps=0.0 time=00:00:02.00 speed=4x\rframe=51 time=00:00:02.01 speed=4x\r\
+frame=100 time=00:00:04.00 speed=4x\rframe=200 time=00:00:08.00 speed=4x\r\n";
+    let mut seen = Vec::new();
+    super::read_transcode_progress(&log[..], |pct| seen.push(pct));
+    assert_eq!(seen, [25, 50, 99]);
+}

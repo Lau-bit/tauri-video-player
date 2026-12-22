@@ -46,7 +46,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TICK: Duration = Duration::from_secs(1);
+/// One look costs about 0.2 ms, and each hide or show is off by up to one tick.
+const TICK: Duration = Duration::from_millis(500);
 /// More than this between two looks means the PC slept or the process was frozen.
 /// Nothing was observed in between, so nothing is counted.
 const GAP: f64 = 10.0;
@@ -275,6 +276,12 @@ struct Stretch {
     hidden_for: f64,
 }
 
+impl Stretch {
+    fn worth_a_row(&self) -> bool {
+        self.visible >= MIN_ROW || self.idle >= MIN_ROW
+    }
+}
+
 /// A video's state between reports, moved along by the clock.
 #[derive(Debug, Clone)]
 struct Video {
@@ -340,6 +347,7 @@ struct View {
     video: Option<Video>,
     view: String,
     id: Option<String>,
+    identified: bool,
     path: PathBuf,
     how: String,
     zoomed: bool,
@@ -356,6 +364,15 @@ fn round(value: f64, places: i32) -> f64 {
 }
 
 impl View {
+    /// Reads the file, so only for a picture that stayed long enough to be logged, and early,
+    /// while the file is still the one that was displayed.
+    fn identify(&mut self) {
+        if !self.identified {
+            self.identified = true;
+            self.id = content_id(&self.path);
+        }
+    }
+
     /// Add the time since the previous look, using what that look saw. Returns a stretch
     /// that is over.
     fn credit(&mut self, at: Instant, now: DateTime<Local>) -> Option<Stretch> {
@@ -574,7 +591,8 @@ impl Logger {
                 kind,
                 video: (kind == Kind::Video).then(Video::new),
                 view: format!("{}-{}", self.run, self.count),
-                id: content_id(&path),
+                id: None,
+                identified: false,
                 path,
                 how,
                 zoomed: false,
@@ -599,6 +617,7 @@ impl Logger {
             video.report(playback);
         }
         if let Some(stretch) = ended {
+            view.identify();
             let row = view.row(self.app, self.agent, &stretch);
             view.part += 1;
             self.append(&[row]);
@@ -613,7 +632,11 @@ impl Logger {
         let mut rows = Vec::new();
         for (key, seen) in keys.iter().zip(seen) {
             let view = self.views.get_mut(key).expect("key comes from the map");
-            if let Some(stretch) = view.credit(at, now) {
+            let ended = view.credit(at, now);
+            if ended.is_some() || view.stretch.is_some() {
+                view.identify();
+            }
+            if let Some(stretch) = ended {
                 let row = view.row(self.app, self.agent, &stretch);
                 rows.push(row);
                 view.part += 1;
@@ -637,7 +660,8 @@ impl Logger {
     fn close(&mut self, mut view: View, at: Instant) {
         let now = Local::now() - chrono::Duration::from_std(at.elapsed()).unwrap_or_default();
         let ended = view.credit(at, now).or_else(|| view.stretch.take());
-        if let Some(stretch) = ended {
+        if let Some(stretch) = ended.filter(Stretch::worth_a_row) {
+            view.identify();
             let row = view.row(self.app, self.agent, &stretch);
             self.append(&[row]);
         }
@@ -657,8 +681,10 @@ impl Logger {
         }
         append_rows(&self.dir, self.app, rows);
         // The beacon must not keep a stretch that is now in the log, or a crash before its
-        // next refresh would log it twice.
-        self.write_beacon(true);
+        // next refresh would log it twice. Without a beacon there is nothing to correct.
+        if self.beacon.is_some() {
+            self.write_beacon(true);
+        }
     }
 
     // The beacon: a copy of the stretches still open, refreshed every 10 s, so a crash or a
@@ -883,7 +909,11 @@ fn visible_fraction(window: &Rect, monitors: &[Rect], covers: &[Rect]) -> f64 {
 #[cfg(windows)]
 mod desktop {
     use super::{visible_fraction, Rect, Seen, HANDS_OFF_AFTER};
-    use std::path::Path;
+    use std::{
+        path::Path,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, RECT},
         Graphics::{
@@ -919,7 +949,11 @@ mod desktop {
     /// One look at the desktop for each of `targets`, in the same order.
     pub fn look(targets: &[isize]) -> Vec<Seen> {
         let mut seen = vec![Seen::default(); targets.len()];
-        if locked() {
+        // Viewers often sit minimized for hours: then there is nothing to measure.
+        let on_screen = |hwnd: isize| unsafe {
+            IsWindowVisible(hwnd as HWND) != 0 && IsIconic(hwnd as HWND) == 0
+        };
+        if !targets.iter().any(|&hwnd| on_screen(hwnd)) || locked() {
             return seen;
         }
         let idle = seconds_since_input();
@@ -1081,7 +1115,23 @@ mod desktop {
         idle
     }
 
+    /// Asked at most every 10 s: the collector writes every 30.
     fn collector_says_active() -> bool {
+        static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+        let Ok(mut last) = LAST.lock() else {
+            return false;
+        };
+        match *last {
+            Some((asked, answer)) if asked.elapsed() < Duration::from_secs(10) => answer,
+            _ => {
+                let answer = ask_collector();
+                *last = Some((Instant::now(), answer));
+                answer
+            }
+        }
+    }
+
+    fn ask_collector() -> bool {
         let Some(home) = std::env::var_os("USERPROFILE") else {
             return false;
         };
@@ -1150,6 +1200,7 @@ mod tests {
             video: None,
             view: "run-1".into(),
             id: Some("00ff".into()),
+            identified: true,
             path: PathBuf::from("C:\\pictures\\a.jpg"),
             how: "open".into(),
             zoomed: false,

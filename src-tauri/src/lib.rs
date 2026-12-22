@@ -1193,6 +1193,29 @@ async fn transcode_file(app: AppHandle, window: WebviewWindow, file_path: String
         .unwrap_or_else(|error| transcode_failed(format!("Transcode task failed: {error}")))
 }
 
+/// Reports each new whole percentage found in ffmpeg's log.
+fn read_transcode_progress(log: impl BufRead, mut report: impl FnMut(u8)) {
+    let mut last = None;
+    let mut duration = None;
+    // ffmpeg redraws its progress line with a bare \r. Splitting on \n alone delivered every
+    // update at once, at the very end, and the percentage never moved.
+    for chunk in log.split(b'\r').map_while(Result::ok) {
+        let text = String::from_utf8_lossy(&chunk);
+        // "Duration: 00:00:08.00, start: ..."
+        if duration.is_none() {
+            duration = parse_after(&text, "Duration:")
+                .and_then(|value| parse_timestamp(value.trim_end_matches(',')));
+        }
+        let current = parse_after(&text, "time=").and_then(parse_timestamp);
+        if let (Some(duration), Some(current)) = (duration.filter(|d| *d > 0.0), current) {
+            let pct = ((current / duration) * 100.0).round().clamp(0.0, 99.0) as u8;
+            if last.replace(pct) != Some(pct) {
+                report(pct);
+            }
+        }
+    }
+}
+
 fn transcode_blocking(app: &AppHandle, label: &str, file_path: &str) -> TranscodeResult {
     let state = app.state::<AppState>();
     kill_transcode(&state, label);
@@ -1239,22 +1262,12 @@ fn transcode_blocking(app: &AppHandle, label: &str, file_path: &str) -> Transcod
         // the main thread (see `APP`). This runs on a blocking-pool thread already.
         let label = label.to_string();
         thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            let mut duration = None;
-            for line in reader.lines().map_while(Result::ok) {
-                if duration.is_none() {
-                    duration = parse_after(&line, "Duration:").and_then(parse_timestamp);
-                }
-                if let (Some(duration), Some(current)) =
-                    (duration, parse_after(&line, "time=").and_then(parse_timestamp))
-                {
-                    let pct = ((current / duration) * 100.0).round().clamp(0.0, 99.0) as u8;
-                    let label = label.clone();
-                    on_main_thread(move |app| {
-                        let _ = app.emit_to(label.as_str(), "video-transcode-progress", pct);
-                    });
-                }
-            }
+            read_transcode_progress(BufReader::new(stderr), |pct| {
+                let label = label.clone();
+                on_main_thread(move |app| {
+                    let _ = app.emit_to(label.as_str(), "video-transcode-progress", pct);
+                });
+            });
         });
     }
 
