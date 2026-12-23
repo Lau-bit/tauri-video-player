@@ -17,6 +17,7 @@
 //   - Counted time with more than HANDS_OFF_AFTER (5 min) since the last input is also
 //     reported as `hands_off_s`. That is a label, never a cut-off.
 //   - A locked or sleeping PC stops the clock at once.
+//   - So does window-control's keep-monitors-off mode, also for a playing video.
 //   - Only files saved on this machine. The caller passes no path for a temporary one.
 //
 // No Tauri handle ever enters this module, only raw HWND values: cloning an AppHandle or
@@ -26,8 +27,9 @@
 //
 // Copied unchanged into every viewer, each of which uses only its part. It needs `chrono` (clock, std),
 // `serde`, `serde_json`, and windows-sys with Win32_Foundation, Win32_Graphics_Dwm,
-// Win32_Graphics_Gdi, Win32_System_StationsAndDesktops, Win32_System_SystemInformation,
-// Win32_UI_Input_KeyboardAndMouse and Win32_UI_WindowsAndMessaging.
+// Win32_Graphics_Gdi, Win32_System_Diagnostics_ToolHelp, Win32_System_StationsAndDesktops,
+// Win32_System_SystemInformation, Win32_System_Threading, Win32_UI_Input_KeyboardAndMouse and
+// Win32_UI_WindowsAndMessaging.
 
 #![allow(dead_code)]
 
@@ -908,23 +910,30 @@ fn visible_fraction(window: &Rect, monitors: &[Rect], covers: &[Rect]) -> f64 {
 
 #[cfg(windows)]
 mod desktop {
-    use super::{visible_fraction, Rect, Seen, HANDS_OFF_AFTER};
+    use super::{guard_armed_at, visible_fraction, Rect, Seen, HANDS_OFF_AFTER};
     use std::{
+        fs,
+        io::{Read, Seek, SeekFrom},
         path::Path,
         sync::Mutex,
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime},
     };
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, RECT},
+        Foundation::{CloseHandle, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT},
         Graphics::{
             Dwm::DwmGetWindowAttribute,
             Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
         },
         System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                TH32CS_SNAPPROCESS,
+            },
             StationsAndDesktops::{
                 CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
             },
             SystemInformation::GetTickCount,
+            Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         },
         UI::{
             Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
@@ -953,7 +962,7 @@ mod desktop {
         let on_screen = |hwnd: isize| unsafe {
             IsWindowVisible(hwnd as HWND) != 0 && IsIconic(hwnd as HWND) == 0
         };
-        if !targets.iter().any(|&hwnd| on_screen(hwnd)) || locked() {
+        if !targets.iter().any(|&hwnd| on_screen(hwnd)) || locked() || monitors_off() {
             return seen;
         }
         let idle = seconds_since_input();
@@ -1097,6 +1106,108 @@ mod desktop {
         }
     }
 
+    /// What the last read of window-control's log said, kept until the file changes.
+    struct Guard {
+        stamp: (u64, Option<SystemTime>),
+        armed_at: Option<i64>,
+        checked: Option<(Instant, bool)>,
+    }
+
+    /// True while window-control is keeping the monitors off. The windows are still laid out
+    /// as if on screen then, so nothing else here would notice.
+    fn monitors_off() -> bool {
+        static LAST: Mutex<Option<Guard>> = Mutex::new(None);
+        let Some(appdata) = std::env::var_os("APPDATA") else {
+            return false;
+        };
+        let path = Path::new(&appdata).join("com.slaur.window-control/monitor-events.jsonl");
+        let Ok(meta) = fs::metadata(&path) else {
+            return false;
+        };
+        let stamp = (meta.len(), meta.modified().ok());
+        let Ok(mut last) = LAST.lock() else {
+            return false;
+        };
+        if last.as_ref().is_none_or(|guard| guard.stamp != stamp) {
+            // Unreadable right now: leave the old answer and try again at the next look.
+            let Some(text) = tail(&path, meta.len()) else {
+                return last
+                    .as_ref()
+                    .is_some_and(|guard| guard.checked.is_some_and(|c| c.1));
+            };
+            *last = Some(Guard {
+                stamp,
+                armed_at: guard_armed_at(&text),
+                checked: None,
+            });
+        }
+        let Some(guard) = last.as_mut() else {
+            return false;
+        };
+        let Some(armed_at) = guard.armed_at else {
+            return false;
+        };
+        match guard.checked {
+            Some((asked, answer)) if asked.elapsed() < Duration::from_secs(5) => answer,
+            _ => {
+                let answer = window_control_ran_at(armed_at);
+                guard.checked = Some((Instant::now(), answer));
+                answer
+            }
+        }
+    }
+
+    /// The end of the log. A whole monitors-off session is about 5 KB.
+    fn tail(path: &Path, len: u64) -> Option<String> {
+        let mut file = fs::File::open(path).ok()?;
+        file.seek(SeekFrom::Start(len.saturating_sub(64 * 1024)))
+            .ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Is a window-control running that was already running at `at` (Unix ms)? One that was
+    /// killed while armed never logs the end, and that must not stop the clock for good, not
+    /// even after it is started again.
+    fn window_control_ran_at(at: i64) -> bool {
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut found = false;
+            let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+            while more && !found {
+                let name = &entry.szExeFile;
+                let length = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                found = String::from_utf16_lossy(&name[..length])
+                    .eq_ignore_ascii_case("window-control.exe")
+                    && started_at(entry.th32ProcessID).is_some_and(|started| started <= at);
+                more = Process32NextW(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+            found
+        }
+    }
+
+    /// When a process started, in Unix ms.
+    unsafe fn started_at(pid: u32) -> Option<i64> {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut times: [FILETIME; 4] = std::mem::zeroed();
+        let [created, exited, kernel, user] = &mut times;
+        let read = GetProcessTimes(process, created, exited, kernel, user);
+        CloseHandle(process);
+        // 100 ns steps since 1601.
+        let ticks = (i64::from(times[0].dwHighDateTime) << 32) | i64::from(times[0].dwLowDateTime);
+        (read != 0).then_some(ticks / 10_000 - 11_644_473_600_000)
+    }
+
     fn seconds_since_input() -> f64 {
         let mut info = LASTINPUTINFO {
             cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
@@ -1153,6 +1264,22 @@ mod desktop {
     pub fn look(targets: &[isize]) -> Vec<Seen> {
         vec![Seen::default(); targets.len()]
     }
+}
+
+/// When window-control's keep-monitors-off mode was switched on (Unix ms), if its log says it
+/// still is. Every session opens with `armed` and closes with one of the other three, all of
+/// which light the screens again.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn guard_armed_at(log: &str) -> Option<i64> {
+    log.lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|event| match event["kind"].as_str()? {
+            "armed" => Some(event["ts"].as_i64()),
+            "wake_completed" | "disarmed" | "gaveup" => Some(None),
+            _ => None,
+        })
+        .flatten()
 }
 
 /// True for a collector that is alive (it writes every 30 s) and reports the user active.
@@ -1490,6 +1617,24 @@ mod tests {
             desktop::look(&[1]);
         }
         println!("{:?} per look", started.elapsed() / 200);
+    }
+
+    #[test]
+    fn monitors_count_as_off_from_arming_until_the_session_closes() {
+        let armed = r#"{"kind":"wake_completed","ts":1}
+{"kind":"armed","ts":5}
+{"kind":"shutdown","ts":6}
+{"kind":"wake","ts":7}
+{"kind":"input_presence","ts":8}"#;
+        assert_eq!(guard_armed_at(armed), Some(5));
+        for close in ["wake_completed", "disarmed", "gaveup"] {
+            let closed =
+                format!("{armed}\n{{\"kind\":\"{close}\",\"ts\":9}}\n{{\"kind\":\"diagnostics\"}}");
+            assert_eq!(guard_armed_at(&closed), None, "{close}");
+        }
+        // Nothing, a line cut off at the start of the tail, or one still being written.
+        assert_eq!(guard_armed_at(""), None);
+        assert_eq!(guard_armed_at("ed\",\"ts\":4}\n{\"kind\":\"arm"), None);
     }
 
     #[test]
