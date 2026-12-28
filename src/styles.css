@@ -61,9 +61,9 @@ input:focus {
   justify-content: space-between;
   z-index: 200;
   -webkit-app-region: drag;
-  /* Dark grey, not the near-black of the page: image-viewer-tauri has the same frameless
-     near-black bar and identical buttons, and the bar is how the two are told apart. */
-  background: var(--s-raised, #1f1f1f);
+  /* Original: dark grey, not the near-black of the page, to tell this window from
+     image-viewer-tauri's identical bar. Onyx: darker than the page (the user's wish). */
+  background: var(--s-sunken, #1f1f1f);
   box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.06);
 }
 
@@ -113,7 +113,6 @@ input:focus {
 
 /* Settings & keys: deliberately quiet — dimmer than the window buttons, set apart by a gap. */
 #titlebar-controls #btn-help {
-  font-size: 12px;
   margin-right: 8px;
   opacity: 0.5;
 }
@@ -1185,7 +1184,7 @@ video::cue {
 }
 
 /* ==============================
-   Keys & Mouse Panel (? / F1)
+   Settings & Keys Panel (cog, ? / F1)
 ============================== */
 /* Toggled with the `hidden` attribute — the explicit rule is needed because the
    display:flex below would otherwise beat the UA's [hidden] { display: none }. */
@@ -1196,13 +1195,13 @@ video::cue {
 #help-panel {
   position: absolute;
   right: 12px;
-  top: 12px;            /* opens under its ? button in the title bar */
-  width: 380px;
+  top: 12px;            /* opens under its cog in the title bar */
+  width: 400px;
   max-width: calc(100% - 24px);
-  max-height: calc(100% - 24px);
+  height: min(680px, calc(100% - 24px));   /* fixed: the tabs must not move when switching */
   display: flex;
   flex-direction: column;
-  background: color-mix(in srgb, var(--s-panel, #141414) 96%, transparent);
+  background: var(--s-panel, #141414);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 8px;
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6);
@@ -1211,15 +1210,38 @@ video::cue {
   z-index: 70;
 }
 
+/* Only when moving by keyboard; the page removes the focus ring everywhere else. */
+#help-panel :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 #help-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 8px 6px 12px;
+  padding: 0 8px 0 4px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  font-weight: 600;
-  font-size: 12px;
   flex-shrink: 0;
+}
+
+#help-tabs button {
+  padding: 10px 8px 8px;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+#help-tabs button:hover {
+  color: var(--text);
+}
+
+#help-tabs button[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--text);
 }
 
 #btn-help-close {
@@ -1236,43 +1258,58 @@ video::cue {
   color: var(--text);
 }
 
-#help-body {
+.help-pane {
+  flex: 1;
+  min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-color: var(--s-thumb, #414141) transparent;
-  padding: 4px 12px 10px;
+  padding: 0 12px 12px;
+}
+
+.help-pane [hidden],
+.help-pane[hidden] {
+  display: none;
+}
+
+/* The rows of the key list can be copied; the settings are controls. */
+#pane-keys section {
   user-select: text;
   -webkit-user-select: text;
 }
 
-#help-body h3 {
+.help-pane h3 {
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--text-muted);
-  margin: 10px 0 4px;
+  margin: 16px 0 6px;
 }
 
-#help-body dl {
+.help-pane section:first-of-type h3 {
+  margin-top: 12px;
+}
+
+.help-pane dl {
   display: grid;
-  grid-template-columns: 132px 1fr;
+  grid-template-columns: 150px 1fr;
   column-gap: 12px;
-  row-gap: 3px;
+  row-gap: 6px;
 }
 
-#help-body dt {
+.help-pane dt {
   color: var(--text);
   line-height: 1.35;
 }
 
-#help-body dd {
+.help-pane dd {
   color: var(--s-soft, #b8b8b8);
   line-height: 1.35;
 }
 
-#help-body kbd,
-#help-body code {
+.help-pane kbd,
+.help-pane code {
   font-family: 'Cascadia Mono', Consolas, monospace;
   font-size: 11px;
   background: rgba(255, 255, 255, 0.08);
@@ -1282,40 +1319,105 @@ video::cue {
   white-space: nowrap;
 }
 
-#help-body code {
+.help-pane code {
   border-color: transparent;
 }
 
+/* A setting: what it does on the left, its control on the right, the whole row clickable. */
 .help-setting {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 0 -8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
   color: var(--text);
   line-height: 1.35;
   cursor: pointer;
-  user-select: none;
-  -webkit-user-select: none;
 }
 
-.help-setting input {
-  margin: 0;
-  accent-color: var(--accent);
-  cursor: pointer;
+.help-setting:hover {
+  background: var(--btn-hover);
 }
 
-.help-setting + .help-setting {
-  margin-top: 6px;
+.setting-text small {
+  display: block;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.setting-number {
+  flex-shrink: 0;
+  color: var(--text-muted);
 }
 
 .help-setting input[type="number"] {
-  width: 52px;
-  padding: 2px 4px;
+  width: 58px;
+  padding: 3px 4px;
   background: rgba(255, 255, 255, 0.08);
   border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 3px;
   color: var(--text);
   font: inherit;
+  text-align: right;
   cursor: text;
+}
+
+.switch {
+  appearance: none;
+  flex-shrink: 0;
+  position: relative;
+  width: 30px;
+  height: 16px;
+  margin: 0;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.22);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.switch::before {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+
+.switch:checked {
+  background: var(--accent);
+}
+
+.switch:checked::before {
+  transform: translateX(14px);
+}
+
+#keys-filter {
+  position: sticky;
+  top: 0;
+  width: 100%;
+  margin-top: 10px;
+  padding: 6px 8px;
+  background: var(--s-raised, #222);
+  border: 1px solid var(--s-line, rgba(255, 255, 255, 0.16));
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font: inherit;
+}
+
+#keys-filter::placeholder {
+  color: var(--text-muted);
+}
+
+#keys-none {
+  margin-top: 16px;
+  color: var(--text-muted);
+  text-align: center;
 }
 
 body.pan-hold-off .pan-hold-note {
@@ -1325,4 +1427,55 @@ body.pan-hold-off .pan-hold-note {
 /* "Ctrl+" drops out of the help row when the plain wheel zooms. */
 body.wheel-zoom-free .wheel-zoom-ctrl {
   display: none;
+}
+
+/* The theme picker inside the panel. #help-panel outranks the shared themes.css. */
+#help-panel #style-picker > .style-label:first-child {
+  display: none;   /* the section's own title says it */
+}
+
+#help-panel #style-picker .style-label {
+  font-size: 11px;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+#help-panel #style-picker .style-grid-surface {
+  grid-template-columns: repeat(auto-fit, minmax(62px, 1fr));   /* all five in one row */
+}
+
+#more-colours > summary {
+  margin: 10px -8px 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+}
+
+#more-colours > summary:hover {
+  background: var(--btn-hover);
+}
+
+#keys-filter::-webkit-search-cancel-button {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  background: var(--text-muted);
+  clip-path: polygon(20% 12%, 50% 42%, 80% 12%, 88% 20%, 58% 50%, 88% 80%, 80% 88%, 50% 58%, 20% 88%, 12% 80%, 42% 50%, 12% 20%);
+  cursor: pointer;
+}
+
+/* A small window has no room to spare around the panel. */
+@media (max-width: 540px), (max-height: 440px) {
+  #help-panel {
+    top: 4px;
+    right: 4px;
+    max-width: calc(100% - 8px);
+    height: calc(100% - 8px);
+  }
+}
+
+#btn-help .control-icon {
+  width: 14px;
+  height: 14px;
 }

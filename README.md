@@ -34,7 +34,8 @@ Minimalist desktop video player built with Tauri 2 and vanilla HTML/CSS/JS. Dark
 - Zoom and pan — `Ctrl`+wheel zooms toward the cursor (up to 20×), drag to pan, `C` resets
 - Zoom-to-fill mode with mouse panning
 - Mute, volume, loop, autoplay settings
-- Themes — `?` → Style: Onyx +2 and others, plus a highlight colour, shared with the other daily apps or kept for this one
+- Settings and a searchable list of every key — the cog in the title bar, or `?` / `F1` straight to the keys
+- Themes — cog → Theme: Onyx +2 and others, plus a highlight colour, shared with the other daily apps or kept for this one
 - Single instance — opening a video while the player is running gives it a window of its
   own in the same process (or uses a window that is still empty)
 - Windows file association registration script

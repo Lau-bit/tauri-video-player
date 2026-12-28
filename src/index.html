@@ -24,7 +24,12 @@
   <div id="titlebar">
     <div id="titlebar-drag"></div>
     <div id="titlebar-controls">
-      <button id="btn-help" title="Settings &amp; keys (? or F1)" aria-label="Settings and keys">?</button>
+      <button id="btn-help" title="Settings (keys: ? or F1)" aria-label="Settings and keys">
+        <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.18V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-2.9-1.18l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 3.1 14H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.18-2.9l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 10 3.09V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 2.8 1.18l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20.9 10H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
       <button id="btn-minimize" title="Minimize">&#x2212;</button>
       <button id="btn-maximize" title="Maximize">&#x25A1;</button>
       <button id="btn-close" title="Close">&#x2715;</button>
@@ -80,30 +85,55 @@
       </div>
     </div>
 
-    <!-- Settings + keys & mouse reference (? / F1 / the ? button in the title bar). The
-         frame ruler carries no tooltips; everything it does is listed here instead. -->
+    <!-- Settings (the title bar's cog) and the keys & mouse reference (? / F1), one tab each.
+         The frame ruler carries no tooltips; everything it does is listed here instead. -->
     <div id="help-panel" role="dialog" aria-label="Settings and keys" hidden>
       <div id="help-head">
-        <span>Settings &amp; keys</span>
+        <div id="help-tabs" role="tablist">
+          <button id="tab-settings" role="tab" aria-controls="pane-settings">Settings</button>
+          <button id="tab-keys" role="tab" aria-controls="pane-keys">Keys &amp; mouse</button>
+        </div>
         <button id="btn-help-close" aria-label="Close">&#x2715;</button>
       </div>
-      <div id="help-body">
+
+      <div id="pane-settings" class="help-pane" role="tabpanel" aria-labelledby="tab-settings">
         <section>
-          <h3>Settings</h3>
+          <h3>Playback</h3>
           <label class="help-setting">
-            <input type="checkbox" id="set-wheel-zoom">
-            <span>Wheel over the video zooms without <kbd>Ctrl</kbd></span>
+            <span class="setting-text">Play after switching videos
+              <small>Next, previous and autoplay start the video at once</small></span>
+            <input type="checkbox" class="switch" id="set-autoplay-switched">
           </label>
           <label class="help-setting">
-            <input type="number" id="set-pan-hold" min="0" max="1000" step="25">
-            <span>ms hold before a drag pans (<kbd>Ctrl</kbd>+drag pans at once; 0 = off)</span>
+            <span class="setting-text">Frame ruler
+              <small>Above the seekbar while paused, for exact frames</small></span>
+            <input type="checkbox" class="switch" id="set-frame-ruler">
           </label>
-          <!-- Filled by themes.js -->
-          <details class="style-section">
-            <summary>Style</summary>
-            <div id="style-picker"></div>
-          </details>
         </section>
+        <section>
+          <h3>Zoom &amp; pan</h3>
+          <label class="help-setting">
+            <span class="setting-text">Zoom with the wheel alone
+              <small>Off: hold <kbd>Ctrl</kbd> and turn the wheel</small></span>
+            <input type="checkbox" class="switch" id="set-wheel-zoom">
+          </label>
+          <label class="help-setting">
+            <span class="setting-text">Hold before a drag pans
+              <small>Keeps a quick click from moving it. 0 = off</small></span>
+            <span class="setting-number"><input type="number" id="set-pan-hold" min="0" max="1000" step="25"> ms</span>
+          </label>
+        </section>
+        <section>
+          <h3>Theme</h3>
+          <!-- Filled by themes.js, folded by renderer.js -->
+          <div id="style-picker"></div>
+        </section>
+      </div>
+
+      <div id="pane-keys" class="help-pane" role="tabpanel" aria-labelledby="tab-keys">
+        <input type="search" id="keys-filter" placeholder="Find a key or action" aria-label="Find a key or action"
+               spellcheck="false" autocomplete="off">
+        <p id="keys-none" hidden>Nothing matches</p>
         <section>
           <h3>Playback</h3>
           <dl>
@@ -176,7 +206,7 @@
           <h3>Files</h3>
           <dl>
             <dt>Drop a file · Open</dt><dd>Open a video in this window &mdash; Open starts in the newest <code>Recordings MM-YYYY</code> folder</dd>
-            <dt><kbd>?</kbd> <kbd>F1</kbd> · title-bar <kbd>?</kbd></dt><dd>This panel</dd>
+            <dt><kbd>?</kbd> <kbd>F1</kbd></dt><dd>These keys; the cog in the title bar opens the settings</dd>
           </dl>
         </section>
       </div>

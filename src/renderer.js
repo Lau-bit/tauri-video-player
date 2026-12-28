@@ -129,6 +129,7 @@ let autoplaySwitchedManualChanges = 0;
 function applyAutoplaySwitched(value) {
   state.autoplaySwitched = value;
   btnAutoplaySwitched.classList.toggle('active', state.autoplaySwitched);
+  document.getElementById('set-autoplay-switched').checked = value;
 }
 
 async function loadAutoplaySwitchedSetting() {
@@ -1765,6 +1766,7 @@ function updateFineVisibility() {
 function setFineVisible(visible) {
   document.body.classList.toggle('fine-hidden', !visible);
   btnFineSeek.classList.toggle('active', visible);
+  setFrameRuler.checked = visible;
   localStorage.setItem('fineSeek.visible', visible ? '1' : '0');
   updateFineVisibility();
 }
@@ -1774,6 +1776,8 @@ function toggleFineVisible() {
 }
 
 btnFineSeek.addEventListener('click', toggleFineVisible);
+const setFrameRuler = document.getElementById('set-frame-ruler');
+setFrameRuler.addEventListener('change', () => setFineVisible(setFrameRuler.checked));
 video.addEventListener('play', updateFineVisibility);
 video.addEventListener('pause', updateFineVisibility);
 video.addEventListener('emptied', updateFineVisibility);
@@ -1783,6 +1787,7 @@ video.addEventListener('loadeddata', updateFineVisibility);
   const on = localStorage.getItem('fineSeek.visible') !== '0';
   document.body.classList.toggle('fine-hidden', !on);
   btnFineSeek.classList.toggle('active', on);
+  setFrameRuler.checked = on;
 }
 
 // ==============================
@@ -2371,7 +2376,11 @@ document.getElementById('set-wheel-zoom').addEventListener('change', (e) => {
   wheelZoomNoCtrl = e.target.checked;
   localStorage.setItem(WHEEL_ZOOM_KEY, wheelZoomNoCtrl ? '1' : '0');
   applyWheelZoomSetting();
-  e.target.blur();   // so Space plays/pauses again instead of re-toggling the box
+});
+// A clicked box gives the focus back, so Space plays / pauses again instead of re-toggling
+// it. One reached by keyboard keeps it, or the next Tab would start over.
+document.getElementById('pane-settings').addEventListener('change', (e) => {
+  if (e.target.type === 'checkbox' && !panelByKeyboard) e.target.blur();
 });
 // Every player window shares this localStorage: keep the others in step.
 window.addEventListener('storage', (e) => {
@@ -2381,9 +2390,29 @@ window.addEventListener('storage', (e) => {
 });
 applyWheelZoomSetting();
 
-// The style picker (themes.js). Its checkboxes give the focus back for the same reason.
-document.getElementById('style-picker').addEventListener('change', (e) => e.target.blur());
 window.addEventListener('stylechange', () => scheduleFineDraw());
+
+// The picker lists some thirty highlight colours. The categories and the clear colours stay
+// in view; the rest fold away, and the fold's title names a colour picked from inside it.
+{
+  const picker = document.getElementById('style-picker');
+  window.appStyle.mount(picker);
+  const more = document.createElement('details');
+  const summary = document.createElement('summary');
+  const grids = [...picker.querySelectorAll('.style-grid-highlight, .style-grid-pairs')].slice(2);
+  more.id = 'more-colours';
+  more.append(summary);
+  picker.append(more);
+  for (const grid of grids) more.append(grid.previousElementSibling, grid);   // its label, then it
+
+  const nameChosen = () => {
+    const chosen = more.querySelector('.style-card.on .style-name');
+    summary.textContent = chosen ? `More colours: ${chosen.textContent}` : 'More colours';
+    return !!chosen;
+  };
+  more.open = nameChosen();
+  window.addEventListener('stylechange', nameChosen);
+}
 
 playerContainer.addEventListener('wheel', (e) => {
   if (!e.ctrlKey && !wheelZoomNoCtrl) return;
@@ -2549,6 +2578,7 @@ btnCrop.addEventListener('click', toggleCrop);
 btnStripAudio.addEventListener('click', toggleStripAudio);
 btnAutoSwitch.addEventListener('click', toggleAutoSwitch);
 btnAutoplaySwitched.addEventListener('click', toggleAutoplaySwitched);
+document.getElementById('set-autoplay-switched').addEventListener('change', toggleAutoplaySwitched);
 btnPrev.addEventListener('click', () => navigateFolder(-1));
 btnNext.addEventListener('click', () => navigateFolder(1));
 btnOpen.addEventListener('click', openFileDialog);
@@ -2568,19 +2598,69 @@ btnFullscreen.addEventListener('click', () => {
 });
 
 // ==============================
-// Settings & keys panel (? / F1 / the title-bar ? button)
+// Settings & keys panel (the title-bar cog = settings, ? / F1 = keys)
 // ==============================
 const helpPanel    = document.getElementById('help-panel');
 const btnHelp      = document.getElementById('btn-help');
 const btnHelpClose = document.getElementById('btn-help-close');
 
-function setHelpOpen(open) {
-  helpPanel.hidden = !open;
-  btnHelp.classList.toggle('active', open);
-  if (open) document.getElementById('help-body').scrollTop = 0;
+// Tab was used in the panel since the last click: Enter and Space then belong to the
+// focused control, not to the player.
+let panelByKeyboard = false;
+helpPanel.addEventListener('focusin', () => { panelByKeyboard = lastInputWasTab; });
+let lastInputWasTab = false;
+document.addEventListener('keydown', (e) => { if (e.key === 'Tab') lastInputWasTab = true; }, true);
+document.addEventListener('pointerdown', () => { lastInputWasTab = panelByKeyboard = false; }, true);
+
+const helpTabs     = { settings: document.getElementById('tab-settings'), keys: document.getElementById('tab-keys') };
+let helpTab = null;   // the tab on screen; null while the panel is closed
+
+// Each pane scrolls by itself and stays where it was, so going back and forth loses nothing.
+function showHelp(tab) {
+  helpTab = tab;
+  helpPanel.hidden = tab === null;
+  btnHelp.classList.toggle('active', tab !== null);
+  for (const [name, button] of Object.entries(helpTabs)) {
+    button.setAttribute('aria-selected', String(name === tab));
+    document.getElementById(`pane-${name}`).hidden = name !== tab;
+  }
 }
-btnHelp.addEventListener('click', () => setHelpOpen(helpPanel.hidden));
-btnHelpClose.addEventListener('click', () => setHelpOpen(false));
+const toggleHelp = (tab) => showHelp(helpTab === tab ? null : tab);
+
+btnHelp.addEventListener('click', () => showHelp(helpTab === null ? 'settings' : null));
+btnHelpClose.addEventListener('click', () => showHelp(null));
+for (const [name, button] of Object.entries(helpTabs)) button.addEventListener('click', () => showHelp(name));
+
+// ---- Find a key ----
+// One character is a key: "m" lists what M does, not every line with an m in it.
+const keysFilter = document.getElementById('keys-filter');
+
+function filterKeys() {
+  const query = keysFilter.value.trim().toLowerCase();
+  document.getElementById('pane-keys').scrollTop = 0;
+  let any = false;
+  for (const section of document.querySelectorAll('#pane-keys section')) {
+    const title = section.querySelector('h3').textContent.toLowerCase();
+    let shown = false;
+    for (const dt of section.querySelectorAll('dt')) {
+      const dd = dt.nextElementSibling;
+      const hit = query.length === 1
+        ? [...dt.querySelectorAll('kbd')].some((kbd) => kbd.textContent.toLowerCase() === query)
+        : `${title} ${dt.textContent} ${dd.textContent}`.toLowerCase().includes(query);
+      dt.hidden = dd.hidden = !hit;
+      shown ||= hit;
+    }
+    section.hidden = !shown;
+    any ||= shown;
+  }
+  document.getElementById('keys-none').hidden = any;
+}
+keysFilter.addEventListener('input', filterKeys);
+keysFilter.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  e.stopPropagation();
+  if (keysFilter.value) { keysFilter.value = ''; filterKeys(); } else showHelp(null);
+});
 // The panel lives inside #player-container: keep its clicks, drags and wheel (it scrolls)
 // from reaching the container's pan / Ctrl+wheel zoom and the video's play toggle.
 for (const type of ['mousedown', 'pointerdown', 'click', 'wheel']) {
@@ -2592,7 +2672,7 @@ let helpDismissClick = false;
 document.addEventListener('mousedown', (e) => {
   helpDismissClick = false;
   if (!helpPanel.hidden && !helpPanel.contains(e.target) && !btnHelp.contains(e.target)) {
-    setHelpOpen(false);
+    showHelp(null);
     helpDismissClick = e.target === video;
   }
 });
@@ -2616,6 +2696,8 @@ document.addEventListener('keydown', async (e) => {
   // Never steal from text inputs (none expected, but defensive)
   if (focused && focused.tagName === 'INPUT' && focused.type !== 'range') return;
 
+  if (panelByKeyboard && helpPanel.contains(focused) && ['Tab', 'Enter', ' '].includes(e.key)) return;
+
   // Blur any focused UI control on keyboard shortcuts to prevent focus ring highlights.
   // Volume/speed bars keep focus only when navigated with their own arrow keys.
   if (focused && focused !== document.body) {
@@ -2632,14 +2714,20 @@ document.addEventListener('keydown', async (e) => {
   }
 
   switch (true) {
+    case e.ctrlKey && e.key === 'f' && helpTab === 'keys': {
+      e.preventDefault();
+      keysFilter.focus();
+      break;
+    }
+
     case (e.key === '?' || e.key === 'F1') && !e.ctrlKey && !e.metaKey: {
       e.preventDefault();   // F1 would otherwise open WebView2's help
-      setHelpOpen(helpPanel.hidden);
+      toggleHelp('keys');
       break;
     }
 
     case e.key === 'Escape' && !helpPanel.hidden: {
-      setHelpOpen(false);
+      showHelp(null);
       break;
     }
 
