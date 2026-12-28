@@ -34,9 +34,9 @@ Minimalist desktop video player built with Tauri 2 and vanilla HTML/CSS/JS. Dark
 - Zoom and pan — `Ctrl`+wheel zooms toward the cursor (up to 20×), drag to pan, `C` resets
 - Zoom-to-fill mode with mouse panning
 - Mute, volume, loop, autoplay settings
-- External editor integration (right-click the editor button to configure)
-- Single instance — opening a video while the player is running hands the file to the
-  existing window instead of starting a second copy
+- Themes — `?` → Style: Onyx +2 and others, plus a highlight colour, shared with the other daily apps or kept for this one
+- Single instance — opening a video while the player is running gives it a window of its
+  own in the same process (or uses a window that is still empty)
 - Windows file association registration script
 
 ## Prerequisites
@@ -95,6 +95,7 @@ src/
   api.js          # window.videoAPI — thin wrapper over Tauri invoke/listen calls
   renderer.js     # All UI logic — playback, seek, drag-drop, keyboard shortcuts
   frame-view.*    # The page of a popped-out frame window
+  themes.js/.css  # Themes and their picker — COPIES from ../app-styles, see Themes below
 
 src-tauri/
   src/
@@ -102,6 +103,7 @@ src-tauri/
                   # codec detection (MP4 box parser), settings, window ops
     frames.rs     # Popped-out frame windows — claiming, placement, minimize/close all
     clipboard.rs  # Copying a frame as an image
+    shared_style.rs # Keeps the theme in step with the other apps — a copy from ../app-styles
     main.rs       # Tauri entry point (calls lib::run)
   tauri.conf.json # App config — window size, CSP, asset protocol
   Cargo.toml      # Rust dependencies
@@ -120,6 +122,15 @@ register-windows-default-app.cmd   # Run once after building to register
 - **Folder cache.** The Rust backend caches directory listings for 60 s with mtime validation so rapid folder navigation doesn't hammer the filesystem.
 - **Transcoding.** When the browser reports a codec error (MediaError code 3 or 4), the frontend calls `transcode_file`. Rust spawns ffmpeg, streams progress events via `video-transcode-progress`, and returns the temp output path when done. The temp file is cleaned up on close or when a new video loads.
 - **Settings** are stored as JSON in the OS app-data directory (`AppHandle::path().app_data_dir()`).
+
+## Themes
+
+The themes live in the sibling project `app-styles`. To add one, add a line to
+`app-styles/src/themes.js` (its README, "Adding a style", has the format), run `node sync.mjs`
+there and rebuild. The picker lists it by itself. An edit to `src/themes.js` here is lost at the next sync.
+
+In this app's CSS a themable colour is written `var(--token, #original)`; "Original" sets no
+tokens. The frame ruler is a canvas, so it asks `appStyle.colour()` and redraws on `stylechange`.
 
 ## Playback-state notes
 

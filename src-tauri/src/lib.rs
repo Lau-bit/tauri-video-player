@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder};
 
 mod clipboard;
 mod frames;
+mod shared_style;
 mod view_log;
 #[cfg(test)]
 mod tests;
@@ -1216,6 +1217,39 @@ fn read_transcode_progress(log: impl BufRead, mut report: impl FnMut(u8)) {
     }
 }
 
+/// H.264 needs even sizes in 4:2:0, and ffmpeg refuses an odd one outright: such a video
+/// could not be converted at all. Drops at most one pixel column and row.
+const EVEN_SIZE: &str = "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0";
+
+/// A conversion's temp file, `vp-<pid>-<ms>-<job>.mp4`, and nothing else.
+fn is_transcode_temp(name: &str) -> bool {
+    name.strip_prefix("vp-")
+        .and_then(|rest| rest.strip_suffix(".mp4"))
+        .is_some_and(|rest| {
+            let parts: Vec<&str> = rest.split('-').collect();
+            parts.len() == 3
+                && parts.iter().all(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+}
+
+/// Conversions left behind by a run that was killed; they are as large as the videos. Only
+/// the first instance gets as far as `setup`, so none of them is still in use — except one
+/// this run has already started for the file it was opened with.
+fn sweep_transcodes() {
+    let own = format!("vp-{}-", std::process::id());
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|name| is_transcode_temp(name) && !name.starts_with(&own)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn transcode_blocking(app: &AppHandle, label: &str, file_path: &str) -> TranscodeResult {
     let state = app.state::<AppState>();
     kill_transcode(&state, label);
@@ -1234,6 +1268,8 @@ fn transcode_blocking(app: &AppHandle, label: &str, file_path: &str) -> Transcod
         .args([
             "-i",
             file_path,
+            "-vf",
+            EVEN_SIZE,
             "-c:v",
             "libx264",
             "-preset",
@@ -1431,9 +1467,12 @@ fn is_same_video_file(a: String, b: String) -> bool {
     is_same_file(Path::new(&a), Path::new(&b))
 }
 
-/// What ffprobe can say about a media file: its container duration and whether it holds
-/// a video stream. `None` when ffprobe can't read the file at all.
+/// What ffprobe can say about a media file: when it starts, its container duration and
+/// whether it holds a video stream. `None` when ffprobe can't read the file at all.
 struct ProbedMedia {
+    /// Rarely more than a few ms, but a stream recorded from the middle of something keeps
+    /// its timestamps. The page's times are the file's own, so they count from here.
+    start: f64,
     duration: f64,
     has_video: bool,
 }
@@ -1444,7 +1483,7 @@ fn probe_media(path: &Path) -> Option<ProbedMedia> {
         "-v",
         "error",
         "-show_entries",
-        "format=duration:stream=codec_type",
+        "format=start_time,duration:stream=codec_type",
         "-of",
         "default=noprint_wrappers=1",
     ])
@@ -1455,16 +1494,19 @@ fn probe_media(path: &Path) -> Option<ProbedMedia> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
+    let mut start = 0.0;
     let mut duration = None;
     let mut has_video = false;
     for line in text.lines() {
         if let Some(value) = line.trim().strip_prefix("duration=") {
             duration = value.parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0);
+        } else if let Some(value) = line.trim().strip_prefix("start_time=") {
+            start = value.parse::<f64>().ok().filter(|s| s.is_finite()).unwrap_or(0.0);
         } else if line.trim() == "codec_type=video" {
             has_video = true;
         }
     }
-    Some(ProbedMedia { duration: duration?, has_video })
+    Some(ProbedMedia { start, duration: duration?, has_video })
 }
 
 /// Checks the finished scratch cut BEFORE it is allowed to replace anything. ffmpeg
@@ -1528,64 +1570,24 @@ fn save_section_blocking(
     crop: Option<CropRect>,
     recycle: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<String, String> {
-    let duration = end - start;
-    if duration <= 0.0 {
-        return Err("Invalid section: end must be after start".to_string());
-    }
     if !Path::new(&file_path).exists() {
         return Err(format!("Source file no longer exists: {file_path}"));
     }
     // Read the source before anything runs: it may be the very file this save replaces.
-    // A section running past the end can only yield what the file holds.
     let source = probe_media(Path::new(&file_path));
+    // A of 0 means "from the beginning", wherever this file's timestamps begin.
+    let file_start = source.as_ref().map_or(0.0, |media| media.start);
+    let start = start.max(file_start);
+    let duration = end - start;
+    if duration <= 0.0 {
+        return Err("Invalid section: end must be after start".to_string());
+    }
+    // A section running past the end can only yield what the file holds.
     let expected = match &source {
-        Some(media) => (end.min(media.duration) - start).max(0.0),
+        Some(media) => (end.min(media.start + media.duration) - start).max(0.0),
         None => duration,
     };
     let source_had_video = source.as_ref().map_or(true, |media| media.has_video);
-
-    let mut cmd = Command::new("ffmpeg");
-    if start > 0.01 {
-        cmd.args(["-ss", &format!("{:.3}", start)]);
-    }
-    cmd.args(["-i", &file_path, "-t", &format!("{:.3}", duration)]);
-
-    if let Some(crop) = &crop {
-        // A crop needs a filter, which forces a video re-encode. Evaluate the crop
-        // against the coded frame (iw/ih) so it stays correct for anamorphic sources,
-        // and trunc(…/2)*2 forces even sizes/offsets for yuv420p. Map only the primary
-        // video (+ optional audio) so a subtitle/data stream can't derail the encode.
-        let filter = format!(
-            "crop=trunc(iw*{:.6}/2)*2:trunc(ih*{:.6}/2)*2:trunc(iw*{:.6}/2)*2:trunc(ih*{:.6}/2)*2",
-            crop.w, crop.h, crop.x, crop.y
-        );
-        cmd.args([
-            "-map",
-            "0:v:0",
-            "-vf",
-            &filter,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            "18",
-            "-pix_fmt",
-            "yuv420p",
-        ]);
-        if strip_audio {
-            cmd.arg("-an");
-        } else {
-            cmd.args(["-map", "0:a?", "-c:a", "copy"]);
-        }
-    } else {
-        // No crop: stream-copy every track losslessly (as before), dropping only
-        // the audio when the strip toggle is on.
-        cmd.args(["-c", "copy"]);
-        if strip_audio {
-            cmd.arg("-an");
-        }
-    }
 
     // Never point ffmpeg at the destination. It truncates its output as soon as it opens
     // it, so writing there directly destroys whatever was in that path the moment
@@ -1600,16 +1602,15 @@ fn save_section_blocking(
     let final_path = PathBuf::from(&output_path);
     let scratch = scratch_path_for(&final_path);
 
-    cmd.arg("-y").arg(&scratch);
-    no_window(&mut cmd);
-    let status = cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|error| {
-            let _ = fs::remove_file(&scratch);
-            format!("Failed to run ffmpeg: {error}")
-        })?;
+    // The streams are copied as they are. Not every codec fits every container though (VP8
+    // from a .webm has no place in an .mp4), so a refused copy is encoded instead.
+    let seek = (start > file_start + 0.01).then_some(start);
+    let mut encoded = false;
+    let mut status = run_cut(&file_path, seek, duration, &scratch, strip_audio, crop.as_ref(), false)?;
+    if !status.success() {
+        encoded = true;
+        status = run_cut(&file_path, seek, duration, &scratch, strip_audio, crop.as_ref(), true)?;
+    }
     if !status.success() {
         let _ = fs::remove_file(&scratch);
         return Err(format!("ffmpeg exited with code {:?}", status.code()));
@@ -1643,11 +1644,14 @@ fn save_section_blocking(
     }
 
     if fs::rename(&scratch, &final_path).is_ok() {
-        return Ok(if replaced {
-            "previous file is in the Recycle Bin".to_string()
-        } else {
-            String::new()
-        });
+        let mut notes = Vec::new();
+        if encoded {
+            notes.push("converted, its format does not fit this file type");
+        }
+        if replaced {
+            notes.push("previous file is in the Recycle Bin");
+        }
+        return Ok(notes.join("; "));
     }
 
     // The name is free but the move still failed. The cut is finished and valid, so park
@@ -1658,6 +1662,80 @@ fn save_section_blocking(
         format!("Could not write {}.", final_path.display())
     };
     Err(park_cut(&scratch, &final_path, &why))
+}
+
+/// One ffmpeg run of a section save, into `scratch`. `encode` converts to H.264/AAC what
+/// would otherwise be copied.
+fn run_cut(
+    file_path: &str,
+    seek: Option<f64>,
+    duration: f64,
+    scratch: &Path,
+    strip_audio: bool,
+    crop: Option<&CropRect>,
+    encode: bool,
+) -> Result<std::process::ExitStatus, String> {
+    let mut cmd = Command::new("ffmpeg");
+    if let Some(seek) = seek {
+        // The file's own timestamp, as the page has it. By default ffmpeg counts from the
+        // file's start, and landed past the end of one whose timestamps begin late.
+        cmd.args(["-seek_timestamp", "1", "-ss", &format!("{seek:.3}")]);
+    }
+    cmd.args(["-i", file_path, "-t", &format!("{duration:.3}")]);
+
+    if let Some(crop) = crop {
+        // A crop needs a filter, which forces a video re-encode. Evaluate the crop
+        // against the coded frame (iw/ih) so it stays correct for anamorphic sources,
+        // and trunc(…/2)*2 forces even sizes/offsets for yuv420p. Map only the primary
+        // video (+ optional audio) so a subtitle/data stream can't derail the encode.
+        let filter = format!(
+            "crop=trunc(iw*{:.6}/2)*2:trunc(ih*{:.6}/2)*2:trunc(iw*{:.6}/2)*2:trunc(ih*{:.6}/2)*2",
+            crop.w, crop.h, crop.x, crop.y
+        );
+        cmd.args([
+            "-map",
+            "0:v:0",
+            "-vf",
+            &filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+        ]);
+        if strip_audio {
+            cmd.arg("-an");
+        } else {
+            cmd.args(["-map", "0:a?", "-c:a", if encode { "aac" } else { "copy" }]);
+        }
+    } else if encode {
+        cmd.args([
+            "-map", "0:v:0?", "-vf", EVEN_SIZE, "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-pix_fmt", "yuv420p",
+        ]);
+        if strip_audio {
+            cmd.arg("-an");
+        } else {
+            cmd.args(["-map", "0:a?", "-c:a", "aac", "-b:a", "192k"]);
+        }
+    } else {
+        // No crop: stream-copy every track losslessly (as before), dropping only
+        // the audio when the strip toggle is on.
+        cmd.args(["-c", "copy"]);
+        if strip_audio {
+            cmd.arg("-an");
+        }
+    }
+
+    cmd.arg("-y").arg(scratch);
+    no_window(&mut cmd);
+    cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().map_err(|error| {
+        let _ = fs::remove_file(scratch);
+        format!("Failed to run ffmpeg: {error}")
+    })
 }
 
 /// Moves a finished cut that may not go to `final_path` to a free `stem (n).ext` beside
@@ -1843,12 +1921,15 @@ pub fn run() {
             request_open(app, file);
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(shared_style::init())
         .setup(|app| {
             // Cloned here, on the main thread, and never dropped. Set before the drain
             // below, so a handover that found it unset is still picked up by that drain.
             let _ = APP.set(app.handle().clone());
             spawn_minimize_watcher();
             frames::sweep_leftovers();
+            // Off the main thread: the temp folder can hold thousands of entries.
+            thread::spawn(sweep_transcodes);
 
             if let Some(window) = app.get_webview_window("main") {
                 // Launched with a file: that is the main window's video, so an external
@@ -1895,6 +1976,7 @@ pub fn run() {
             transcode_file,
             save_section,
             is_same_video_file,
+            shared_style::shared_style_pick,
             view_log_frame,
             view_log_playback,
             view_log_video,

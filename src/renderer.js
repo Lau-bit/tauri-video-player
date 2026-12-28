@@ -25,6 +25,7 @@ const state = {
   playbackRate: 1,
   tempFile: null,           // path of current transcoded temp file
   transcodeCancel: null,    // cleanup fn for transcode-progress listener
+  transcodeInterrupted: null, // loadSequence of the video whose conversion a minimize stopped
   pausedForHiddenWindow: false,
   closing: false,
   sectionLoop: false,
@@ -158,6 +159,10 @@ function samePath(a, b) {
     a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase();
 }
 
+function fileNameOf(filePath) {
+  return filePath.split(/[\\/]/).pop();
+}
+
 function indexInFolder(files, filePath) {
   const exact = files.indexOf(filePath);
   return exact !== -1 ? exact : files.findIndex((candidate) => samePath(candidate, filePath));
@@ -230,7 +235,7 @@ async function loadFile(filePath, forcePlay = false, fromNavigation = false, how
   if (previousTemp) window.videoAPI.cleanupTemp(previousTemp);
 
   // Extract just the filename for display
-  const name = filePath.replace(/\\/g, '/').split('/').pop();
+  const name = fileNameOf(filePath);
   filenameDisplay.textContent = name;
   document.title = name + ' — Video Player';
 
@@ -244,12 +249,16 @@ async function loadFile(filePath, forcePlay = false, fromNavigation = false, how
   // playback is under way rather than delaying it.
   const files = await window.videoAPI.getFolderFiles(filePath);
   if (superseded()) return;
+  const queued = state.folderFiles[navTargetIndex];
   state.folderFiles = files;
   state.folderIndex = indexInFolder(files, filePath);
   // A navigation-driven load must NOT resync the target: the user may already be several
   // presses further along, and resetting here would strand the queued moves. Any other
   // way of opening a file (dialog, drop, CLI, handover) starts a fresh position.
-  if (!fromNavigation) navTargetIndex = state.folderIndex;
+  // It is a place in the OLD list though: a recording added since shifts every index, and
+  // the next press then landed on the video already playing. So keep the file it meant.
+  navTargetIndex = fromNavigation && queued ? indexInFolder(files, queued) : state.folderIndex;
+  if (navTargetIndex < 0) navTargetIndex = state.folderIndex;
 
   await loadSubtitlesFor(filePath, sequence);
 }
@@ -314,6 +323,12 @@ function togglePlayPause() {
   } else {
     video.pause();
   }
+}
+
+// Before there is metadata, setting currentTime does not seek: it becomes the position the
+// NEXT video starts at. → in an empty player made the first video open 5 s in.
+function canSeek() {
+  return video.readyState >= HTMLMediaElement.HAVE_METADATA;
 }
 
 function updatePlayBtn() {
@@ -400,6 +415,12 @@ function timeAtFraction(fraction) {
   return state.timeOrigin + clamp(fraction, 0, 1) * span;
 }
 
+// The way back: where on the bar, in percent, a currentTime sits.
+function percentAtTime(time) {
+  const span = playableDuration();
+  return span === null ? 0 : clamp((time - state.timeOrigin) / span, 0, 1) * 100;
+}
+
 function updateTimelineDisplay() {
   // While the pointer holds the thumb, the bar belongs to the user. `isScrubbing` was
   // assigned for exactly this and then never read, so playback kept rewriting the thumb
@@ -459,6 +480,9 @@ function updateSpeedControls(skipSliderUpdate = false) {
 
 function setPlaybackRate(rate, fromSlider = false) {
   state.playbackRate = Number(clampPlaybackRate(rate).toFixed(2));
+  // The default too: every video.load() falls back to it, and `ratechange` would then take
+  // that for the user's choice (a save over the source reset the speed).
+  video.defaultPlaybackRate = state.playbackRate;
   video.playbackRate = state.playbackRate;
   updateSpeedControls(fromSlider);
 }
@@ -505,9 +529,9 @@ function toggleLoop() {
 // Section Loop (A-B)
 // ==============================
 function updateSectionMarkers() {
-  if (!isFinite(video.duration) || video.duration === 0) return;
-  const startPct = (state.sectionStart / video.duration) * 100;
-  const endPct   = (state.sectionEnd   / video.duration) * 100;
+  if (playableDuration() === null) return;
+  const startPct = percentAtTime(state.sectionStart);
+  const endPct   = percentAtTime(state.sectionEnd);
   sectionMarkerStart.style.left = startPct.toFixed(3) + '%';
   sectionMarkerEnd.style.left   = endPct.toFixed(3)   + '%';
   sectionRegion.style.left      = startPct.toFixed(3) + '%';
@@ -515,16 +539,19 @@ function updateSectionMarkers() {
   scheduleFineDraw();   // the precision ruler shades the same section
 }
 
+// A section end not chosen yet is the end of the video, once that is known. Until then it
+// is Infinity: as 0 it made → jump to the start and playback stop at once.
+function settleSectionEnd() {
+  if (state.sectionEnd > 0 && isFinite(state.sectionEnd)) return;
+  state.sectionEnd = video.duration > 0 ? video.duration : Infinity;
+}
+
 function enableSectionLoop() {
-  const dur   = isFinite(video.duration) ? video.duration : 0;
   const saved = sectionPositions.get(state.filePath);
-  if (saved) {
-    state.sectionStart = saved.start;
-    state.sectionEnd   = dur > 0 ? Math.min(saved.end, dur) : saved.end;
-  } else {
-    state.sectionStart = 0;
-    state.sectionEnd   = dur;
-  }
+  state.sectionStart = saved ? saved.start : 0;
+  state.sectionEnd   = saved ? saved.end : 0;
+  if (isFinite(video.duration)) state.sectionEnd = Math.min(state.sectionEnd, video.duration);
+  settleSectionEnd();
   state.sectionLoop = true;
   applyLoopMode();
   document.body.classList.add('section-loop-active');
@@ -1005,11 +1032,20 @@ async function enterHiddenWindowState() {
     video.pause();
   }
 
-  await cancelActiveTranscode('Transcode cancelled while minimized');
+  if (document.body.classList.contains('transcoding')) state.transcodeInterrupted = loadSequence;
+  await cancelActiveTranscode('Conversion stopped while minimized');
 }
 
 function leaveHiddenWindowState() {
   if (state.closing) return;
+  // Start the conversion over, unless another video was opened since. Without this the
+  // video could not be played at all until it was opened again.
+  const interrupted = state.transcodeInterrupted;
+  state.transcodeInterrupted = null;
+  if (interrupted === loadSequence) {
+    filenameDisplay.textContent = fileNameOf(state.filePath);
+    startTranscode();
+  }
   if (!state.pausedForHiddenWindow) return;
   state.pausedForHiddenWindow = false;
   if (video.src) {
@@ -1055,7 +1091,7 @@ function resetFrameMeasurement() {
 }
 
 function stepFrame(direction) {
-  if (!video.src) return;
+  if (!canSeek()) return;
   if (!video.paused) video.pause();
   const span = playableDuration();
   const max = span === null ? Infinity : state.timeOrigin + span;
@@ -1468,6 +1504,10 @@ function drawFineRuler() {
   const first = Math.max(0, Math.floor(center - reach));
   const last = Math.min(count - 1, Math.ceil(center + reach));
 
+  // CSS variables do not reach a canvas; `stylechange` below redraws it.
+  const accent = window.appStyle.colour('accent-cyan', '#0078d4');
+  const accentBright = window.appStyle.colour('view-bright', '#4aa8ff');
+
   // Media extent: outside it the ruler stays dark, so the ends of the video are visible.
   ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
   ctx.fillRect(xOf(0) - ppf / 2, 0, (Math.min(count - 1, last + reach) + 1) * ppf + 1, h);
@@ -1475,7 +1515,7 @@ function drawFineRuler() {
   if (state.sectionLoop && state.sectionEnd > state.sectionStart) {
     const a = frameAt(state.sectionStart);
     const b = frameAt(state.sectionEnd);
-    ctx.fillStyle = 'rgba(0, 120, 212, 0.16)';
+    ctx.fillStyle = `${accent}29`;   // 16%
     ctx.fillRect(xOf(a) - ppf / 2, 0, (b - a + 1) * ppf, h);
   }
 
@@ -1510,9 +1550,9 @@ function drawFineRuler() {
   // The frame on screen: a filled cell plus a bright centre line that reads even at a
   // 2-pixel zoom.
   const xc = xOf(current);
-  ctx.fillStyle = 'rgba(0, 120, 212, 0.45)';
+  ctx.fillStyle = `${accent}73`;   // 45%
   ctx.fillRect(xc - ppf / 2, 0, Math.max(ppf, 2), h);
-  ctx.fillStyle = '#4aa8ff';
+  ctx.fillStyle = accentBright;
   ctx.fillRect(Math.round(xc) - 1, 0, 2, h);
 }
 
@@ -1663,7 +1703,7 @@ function parseFineTarget(text) {
 }
 
 function openFineGoto() {
-  if (!video.src) return;
+  if (!video.src || state.noUI || state.zoomFill) return;   // the box is hidden with the bar
   // Going to a frame is a paused activity, and pausing is what brings the bar up.
   if (!video.paused) video.pause();
   setFineVisible(true);
@@ -1939,15 +1979,27 @@ video.addEventListener('loadeddata', () => {
 video.addEventListener('loadedmetadata', () => {
   updateTimelineDisplay();
   if (state.sectionLoop) {
-    if (state.sectionEnd === 0) state.sectionEnd = video.duration;
+    settleSectionEnd();
     updateSectionMarkers();
   }
   updateCropOverlay(); // video dimensions now known — realign the crop content rect
 });
-video.addEventListener('durationchange', updateTimelineDisplay);
-video.addEventListener('timeupdate', () => { noteTimeOrigin(); updateTimelineDisplay(); });
+video.addEventListener('durationchange', () => {
+  updateTimelineDisplay();
+  if (state.sectionLoop && video.duration > 0) {
+    settleSectionEnd();
+    updateSectionMarkers();
+  }
+});
 video.addEventListener('timeupdate', () => {
-  if (!state.sectionLoop || !isFinite(video.duration)) return;
+  if (noteTimeOrigin() && state.sectionLoop) updateSectionMarkers();
+  updateTimelineDisplay();
+});
+video.addEventListener('timeupdate', () => {
+  // Only playback runs into B. Paused, the position is wherever it was put: acting on it
+  // here re-seeked to B on every timeupdate that very seek caused (measured: 2,000 seeks
+  // a second, for as long as the video stood at B), and with Loop on B could not be viewed.
+  if (!state.sectionLoop || !isFinite(video.duration) || video.paused) return;
   if (video.currentTime >= state.sectionEnd) {
     if (state.loop) {
       video.currentTime = state.sectionStart;
@@ -1976,6 +2028,7 @@ video.addEventListener('ended', () => {
 video.addEventListener('error', async () => {
   const err = video.error;
   if (!err) return;
+  const sequence = loadSequence;
 
   let detail = '';
 
@@ -1983,6 +2036,9 @@ video.addEventListener('error', async () => {
   if (state.filePath) {
     const codecs = await window.videoAPI.getCodecInfo(state.filePath);
     if (codecs && codecs.length) detail = codecs.join(', ');
+    // Another video was opened meanwhile. The error is not that one's, and carrying on
+    // labelled it with this message and converted it.
+    if (sequence !== loadSequence) return;
   }
 
   // MediaError codes: 1=aborted, 2=network, 3=decode, 4=not supported
@@ -2013,8 +2069,11 @@ video.addEventListener('error', async () => {
 // ==============================
 // ffmpeg Transcoding
 // ==============================
+let transcodeRun = 0;
+
 async function startTranscode() {
   if (!state.filePath) return;
+  const run = ++transcodeRun;
 
   transcodeMsg.textContent = 'Transcoding with ffmpeg\u2026';
   transcodeBar.style.width = '0%';
@@ -2033,7 +2092,8 @@ async function startTranscode() {
   // Another file was opened while ffmpeg ran. The transcode runs off the main thread, so
   // it can finish in the gap before that load's cancel lands — and would then play the
   // previous file's conversion over the new one.
-  if (startedAt !== loadSequence) {
+  // Or this run was stopped by a minimize and a newer one has taken its place.
+  if (startedAt !== loadSequence || run !== transcodeRun) {
     if (result?.success && result.outputPath) window.videoAPI.cleanupTemp(result.outputPath);
     return;
   }
@@ -2047,6 +2107,8 @@ async function startTranscode() {
     state.tempFile = result.outputPath;
     const fileUrl = await window.videoAPI.getFileUrl(result.outputPath);
     const sequence = ++loadSequence;
+    filenameDisplay.textContent = fileNameOf(state.filePath);   // it said why it had to convert
+    resetTimeModel();
     updateTimelineDisplay();
     video.src = fileUrl;
     video.load();
@@ -2319,6 +2381,10 @@ window.addEventListener('storage', (e) => {
 });
 applyWheelZoomSetting();
 
+// The style picker (themes.js). Its checkboxes give the focus back for the same reason.
+document.getElementById('style-picker').addEventListener('change', (e) => e.target.blur());
+window.addEventListener('stylechange', () => scheduleFineDraw());
+
 playerContainer.addEventListener('wheel', (e) => {
   if (!e.ctrlKey && !wheelZoomNoCtrl) return;
   e.preventDefault();
@@ -2341,12 +2407,11 @@ function startSectionMarkerDrag(isStart) {
     e.stopPropagation();
 
     const onMove = (moveEvent) => {
-      if (!isFinite(video.duration) || video.duration === 0) return;
       const rect = seekbar.getBoundingClientRect();
-      const pct  = Math.max(0, Math.min(1, (moveEvent.clientX - rect.left) / rect.width));
-      const time = pct * video.duration;
+      const time = timeAtFraction((moveEvent.clientX - rect.left) / rect.width);
+      if (time === null) return;
       if (isStart) {
-        state.sectionStart = Math.max(0, Math.min(time, state.sectionEnd - 0.25));
+        state.sectionStart = Math.max(state.timeOrigin, Math.min(time, state.sectionEnd - 0.25));
       } else {
         state.sectionEnd = Math.min(video.duration, Math.max(time, state.sectionStart + 0.25));
       }
@@ -2357,8 +2422,8 @@ function startSectionMarkerDrag(isStart) {
         video.currentTime = state.sectionEnd;
       }
       const markerTime = isStart ? state.sectionStart : state.sectionEnd;
-      sectionDragTooltip.textContent = formatTime(markerTime);
-      sectionDragTooltip.style.left = ((markerTime / video.duration) * 100).toFixed(3) + '%';
+      sectionDragTooltip.textContent = formatTime(markerTime - state.timeOrigin, playableDuration());
+      sectionDragTooltip.style.left = percentAtTime(markerTime).toFixed(3) + '%';
       sectionDragTooltip.classList.add('visible');
     };
 
@@ -2392,7 +2457,13 @@ cropResizeObserver.observe(playerContainer);
 btnSaveSection.addEventListener('click', async () => {
   if (!state.filePath || !state.sectionLoop || !isFinite(video.duration)) return;
 
-  const srcNorm = state.filePath.replace(/\\/g, '/');
+  // What to save is settled now. Playback goes on behind the dialog, and with autoplay it
+  // can move to the next video: read afterwards, the save cut THAT one under this name.
+  const sourcePath = state.filePath;
+  const { sectionStart, sectionEnd, stripAudio } = state;
+  const crop = state.cropActive ? computeCrop() : null;
+
+  const srcNorm = sourcePath.replace(/\\/g, '/');
   const dir     = srcNorm.includes('/') ? srcNorm.slice(0, srcNorm.lastIndexOf('/')) : '';
   const base    = srcNorm.split('/').pop();
   const stem    = base.includes('.') ? base.slice(0, base.lastIndexOf('.')) : base;
@@ -2401,16 +2472,14 @@ btnSaveSection.addEventListener('click', async () => {
   const outputPath = await window.videoAPI.saveSectionDialog(defaultPath.replace(/\//g, '\\'));
   if (!outputPath) return;
 
-  const crop = state.cropActive ? computeCrop() : null;
-  const stripAudio = state.stripAudio;
-  const sourcePath = state.filePath;
-
   // Saving over the file we're playing is a normal thing to want (drop the first few
   // seconds, keep the name). It only works if we let go of the file first: while the
   // <video> element holds it open, Windows refuses to replace it. Asked of the backend
   // rather than string-compared here, because `Clip.mp4` and `clip.mp4` are one file.
-  const overwritesSource = await window.videoAPI.isSameVideoFile(sourcePath, outputPath);
-  const cutStart = state.sectionStart;
+  const playingPath = state.filePath;
+  const replacesPlaying = await window.videoAPI.isSameVideoFile(playingPath, outputPath);
+  const cutStart = samePath(playingPath, sourcePath) ? Math.max(sectionStart, state.timeOrigin) : 0;
+  const sequence = loadSequence;
   const resumeAt = video.currentTime;
   const wasPlaying = !video.paused && !video.ended;
   let saved = false;
@@ -2422,7 +2491,7 @@ btnSaveSection.addEventListener('click', async () => {
   document.body.classList.add('saving');
   btnSaveSection.disabled = true;
 
-  if (overwritesSource) {
+  if (replacesPlaying) {
     video.pause();
     video.removeAttribute('src');
     video.load(); // drops WebView2's handle on the file about to be replaced
@@ -2432,21 +2501,24 @@ btnSaveSection.addEventListener('click', async () => {
   try {
     // Ok carries a note, e.g. that the file it replaced went to the Recycle Bin.
     const note = await window.videoAPI.saveSection(
-      sourcePath, state.sectionStart, state.sectionEnd, outputPath, stripAudio, crop,
+      sourcePath, sectionStart, sectionEnd, outputPath, stripAudio, crop,
     );
     saved = true;
-    const savedName = outputPath.replace(/\\/g, '/').split('/').pop();
-    statusText = 'Saved: ' + savedName + (note ? ' — ' + note : '');
+    statusText = 'Saved: ' + fileNameOf(outputPath) + (note ? ' — ' + note : '');
     statusMs = note ? 5000 : 3000;
   } catch (err) {
     statusText = '⚠ Save failed: ' + (err?.message || String(err));
     statusMs = 6000;
   } finally {
-    if (overwritesSource) {
+    if (replacesPlaying) {
+      sectionPositions.delete(playingPath);
+      if (saved) fileRevisions.set(playingPath, Date.now());
+    }
+    // Unless another video was opened during the save: that one stays.
+    if (replacesPlaying && sequence === loadSequence) {
       // We let go of the file, so it has to come back either way — it's a different
       // video now if the save landed, the untouched original if it didn't. A-B markers
       // pointed into the old timeline, so they go.
-      sectionPositions.delete(sourcePath);
       state.sectionStart = 0;
       state.sectionEnd = 0;
       // Everything before the cut is gone from the file, so the playhead moves back by
@@ -2456,8 +2528,7 @@ btnSaveSection.addEventListener('click', async () => {
       video.addEventListener('loadedmetadata', () => {
         video.currentTime = Math.max(0, Math.min(resumeTo, video.duration || 0));
       }, { once: true });
-      if (saved) fileRevisions.set(sourcePath, Date.now());
-      await loadFile(sourcePath, wasPlaying, false, 'auto');
+      await loadFile(playingPath, wasPlaying, false, 'auto');
     }
     document.body.classList.remove('saving');
     btnSaveSection.disabled = false;
@@ -2529,6 +2600,14 @@ document.addEventListener('mousedown', (e) => {
 // ==============================
 // Keyboard Shortcuts
 // ==============================
+// On / off keys act once per press; held down, they flickered at the key-repeat rate.
+const TOGGLE_KEYS = new Set([' ', '?', 'F1', 'a', 'f', 'l', 'm', 'p', 'q', 's', 'z']);
+
+// Whole hundredths: ten steps of 0.1 down from 1 otherwise stop at 1e-16, not silence.
+function steppedVolume(delta) {
+  return clamp(Math.round((video.volume + delta) * 100) / 100, 0, 1);
+}
+
 document.addEventListener('keydown', async (e) => {
   // Let range inputs handle their own arrow keys only when focused
   const focused = document.activeElement;
@@ -2544,6 +2623,12 @@ document.addEventListener('keydown', async (e) => {
       (focused === volumeBar || focused === speedBar) &&
       (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown');
     if (!keepFocus) focused.blur();
+  }
+
+  if (e.repeat && !e.ctrlKey && !e.metaKey &&
+      TOGGLE_KEYS.has(e.key.length === 1 ? e.key.toLowerCase() : e.key)) {
+    e.preventDefault();
+    return;
   }
 
   switch (true) {
@@ -2614,6 +2699,7 @@ document.addEventListener('keydown', async (e) => {
     // (0.25× → 1.25 s, 1× → 5 s, 2× → 10 s).
     case e.key === 'ArrowLeft' && focused !== volumeBar && focused !== speedBar: {
       e.preventDefault();
+      if (!canSeek()) break;
       const leftMin = state.sectionLoop ? state.sectionStart : state.timeOrigin;
       video.currentTime = Math.max(leftMin, video.currentTime - seekStepSeconds());
       break;
@@ -2621,6 +2707,7 @@ document.addEventListener('keydown', async (e) => {
 
     case e.key === 'ArrowRight' && focused !== volumeBar && focused !== speedBar: {
       e.preventDefault();
+      if (!canSeek()) break;
       const span = playableDuration();
       const rightMax = state.sectionLoop
         ? state.sectionEnd
@@ -2671,17 +2758,18 @@ document.addEventListener('keydown', async (e) => {
       break;
     }
 
-    case e.key === 'ArrowUp' && !isRangeInput: {
+    // Not the seekbar: focused by a click, it took the first ↑/↓ as a nudge of its thumb.
+    case e.key === 'ArrowUp' && focused !== volumeBar && focused !== speedBar: {
       e.preventDefault();
-      video.volume = Math.min(1, video.volume + 0.1);
+      video.volume = steppedVolume(0.1);
       volumeBar.value = Math.round(video.volume * 100);
       video.muted = false;
       break;
     }
 
-    case e.key === 'ArrowDown' && !isRangeInput: {
+    case e.key === 'ArrowDown' && focused !== volumeBar && focused !== speedBar: {
       e.preventDefault();
-      video.volume = Math.max(0, video.volume - 0.1);
+      video.volume = steppedVolume(-0.1);
       volumeBar.value = Math.round(video.volume * 100);
       break;
     }

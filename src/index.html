@@ -11,7 +11,12 @@
              media-src 'self' asset: http://asset.localhost blob:;
              img-src 'self' data: asset: http://asset.localhost blob:;">
   <title>Video Player</title>
+  <!-- Before the first paint; see themes.js. -->
+  <script src="themes.js" data-prefix="videoplayer"
+    data-original="#0a0a0a #141414 #1f1f1f #333333 #e8e8e8 #888888"
+    data-original-colours="#0078d4 #4aa8ff #888888 #e8e8e8 #e0a030"></script>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="themes.css">
 </head>
 <body>
 
@@ -93,6 +98,11 @@
             <input type="number" id="set-pan-hold" min="0" max="1000" step="25">
             <span>ms hold before a drag pans (<kbd>Ctrl</kbd>+drag pans at once; 0 = off)</span>
           </label>
+          <!-- Filled by themes.js -->
+          <details class="style-section">
+            <summary>Style</summary>
+            <div id="style-picker"></div>
+          </details>
         </section>
         <section>
           <h3>Playback</h3>

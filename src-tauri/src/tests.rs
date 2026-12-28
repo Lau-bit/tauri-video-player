@@ -688,3 +688,66 @@ frame=100 time=00:00:04.00 speed=4x\rframe=200 time=00:00:08.00 speed=4x\r\n";
     super::read_transcode_progress(&log[..], |pct| seen.push(pct));
     assert_eq!(seen, [25, 50, 99]);
 }
+
+/// Runs ffmpeg with `args`, writing `out`.
+fn ffmpeg(args: &str, out: &Path) {
+    let status = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-y"])
+        .args(args.split(' '))
+        .arg(out)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg {args}");
+}
+
+#[test]
+fn a_section_of_a_file_with_late_timestamps_is_cut_where_it_was_marked() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = test_dir("late");
+    let source = dir.join("late.webm");
+    ffmpeg(
+        "-f lavfi -i testsrc=size=320x240:rate=30:duration=6 -c:v libvpx -deadline realtime -g 15 -output_ts_offset 100",
+        &source,
+    );
+    // The page's times are the file's own, 100-106. The second has A left at its default.
+    for (name, start, end, length) in [("middle", 102.0, 105.0, 3.0), ("head", 0.0, 104.0, 4.0)] {
+        let out = dir.join(format!("{name}.webm"));
+        save_section_blocking(
+            source.to_string_lossy().into(), start, end, out.to_string_lossy().into(), false, None, &no_recycle,
+        )
+        .expect("save");
+        let got = duration_of(&out);
+        assert!((got - length).abs() < 0.6, "{name}: {got}s, wanted {length}s");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_codec_the_container_cannot_hold_is_converted_instead_of_refused() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = test_dir("vp8");
+    let source = dir.join("odd.webm");
+    // An odd size too, as a recorded browser window easily has.
+    ffmpeg("-f lavfi -i color=red:size=321x241:rate=30:duration=4 -c:v libvpx -deadline realtime", &source);
+    let out = dir.join("cut.mp4");
+    let note = save_section_blocking(
+        source.to_string_lossy().into(), 1.0, 3.0, out.to_string_lossy().into(), false, None, &no_recycle,
+    )
+    .expect("save");
+    assert!(note.contains("converted"), "{note}");
+    assert_decodes_cleanly(&out);
+    assert_no_scratch_left(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_conversion_leftovers_are_swept() {
+    assert!(is_transcode_temp("vp-64908-1797912874875-1.mp4"));
+    for name in ["vp-test-1-late", "vp-1-2.mp4", "vp-1-2-3-4.mp4", "vp-1-2-x.mp4", "vp-1--3.mp4", "vp-1-2-3.webm", "clip.mp4"] {
+        assert!(!is_transcode_temp(name), "{name}");
+    }
+}

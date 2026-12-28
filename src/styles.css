@@ -1,11 +1,12 @@
 /* ==============================
    Design Tokens
+   var(--token, #original): themes.js sets the tokens, "Original" sets none.
 ============================== */
 :root {
-  --bg: #0a0a0a;
-  --accent: #0078d4;
-  --text: #e8e8e8;
-  --text-muted: #888;
+  --bg: var(--s-bg, #0a0a0a);
+  --accent: var(--accent-cyan, #0078d4);
+  --text: var(--s-text, #e8e8e8);
+  --text-muted: var(--s-dim, #888);
   --btn-hover: rgba(255, 255, 255, 0.08);
   --btn-active-bg: rgba(255, 255, 255, 0.14);
   --radius-sm: 4px;
@@ -62,7 +63,7 @@ input:focus {
   -webkit-app-region: drag;
   /* Dark grey, not the near-black of the page: image-viewer-tauri has the same frameless
      near-black bar and identical buttons, and the bar is how the two are told apart. */
-  background: #1f1f1f;
+  background: var(--s-raised, #1f1f1f);
   box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.06);
 }
 
@@ -171,6 +172,11 @@ body.zoom-fill #player-container {
   cursor: none;
 }
 
+/* Black is for letterboxing a picture; an empty player shows the page. */
+body:not(.has-video) #video {
+  background: var(--s-bg, #000);
+}
+
 body.ui-visible #video {
   cursor: default;
 }
@@ -185,7 +191,7 @@ body.no-ui #video {
 #drop-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(0, 120, 212, 0.12);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
   border: 2px dashed var(--accent);
   border-radius: 8px;
   display: flex;
@@ -231,7 +237,7 @@ body.transcoding #transcode-overlay {
   align-items: center;
   gap: 12px;
   padding: 28px 36px;
-  background: #1c1c1c;
+  background: var(--s-panel2, #1c1c1c);
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   min-width: 280px;
@@ -307,7 +313,7 @@ body.saving #save-overlay {
   align-items: center;
   gap: 16px;
   padding: 30px 44px;
-  background: #1c1c1c;
+  background: var(--s-panel2, #1c1c1c);
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
@@ -481,7 +487,7 @@ body.zoom-fill #fine-row {
   padding: 0 7px;
   border: 1px solid var(--accent);
   border-radius: var(--radius-sm);
-  background: #141414;
+  background: var(--s-panel, #141414);
   color: var(--text);
   font: inherit;
   outline: none;
@@ -493,7 +499,7 @@ body.zoom-fill #fine-row {
 }
 
 #fine-readout.invalid #fine-goto {
-  border-color: #d9534f;
+  border-color: var(--status-error, #d9534f);
 }
 
 #fine-wrap {
@@ -831,7 +837,7 @@ body.has-frames #control-bar #btn-frames-close {
 }
 
 #control-bar #btn-frames-toggle.full #frames-count {
-  color: #e0a030;
+  color: var(--status-warn, #e0a030);
 }
 
 #frames-glyph {
@@ -847,7 +853,7 @@ body.has-frames #control-bar #btn-frames-close {
   max-width: calc(100% - 24px);
   padding: 6px 12px;
   border-radius: var(--radius-sm);
-  background: rgba(20, 20, 20, 0.92);
+  background: color-mix(in srgb, var(--s-panel, #141414) 92%, transparent);
   color: var(--text);
   font-size: 12px;
   opacity: 0;
@@ -868,7 +874,7 @@ body.has-frames #control-bar #btn-frames-close {
 }
 
 .toggle-btn.active {
-  color: #fff !important;
+  color: var(--lens-ink, #fff) !important;
   background: var(--accent) !important;
 }
 
@@ -1196,7 +1202,7 @@ video::cue {
   max-height: calc(100% - 24px);
   display: flex;
   flex-direction: column;
-  background: rgba(20, 20, 20, 0.96);
+  background: color-mix(in srgb, var(--s-panel, #141414) 96%, transparent);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 8px;
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6);
@@ -1233,6 +1239,7 @@ video::cue {
 #help-body {
   overflow-x: hidden;
   overflow-y: auto;
+  scrollbar-color: var(--s-thumb, #414141) transparent;
   padding: 4px 12px 10px;
   user-select: text;
   -webkit-user-select: text;
@@ -1260,7 +1267,7 @@ video::cue {
 }
 
 #help-body dd {
-  color: #b8b8b8;
+  color: var(--s-soft, #b8b8b8);
   line-height: 1.35;
 }
 
