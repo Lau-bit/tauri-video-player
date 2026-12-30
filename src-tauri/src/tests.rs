@@ -573,10 +573,14 @@ fn open_dialog_starts_in_newest_recordings_month_by_name() {
 // ==============================
 
 mod popped_frames {
-    use super::super::frames::{place_frame, Claim, FrameBook, FrameKey, FramePicture, Rect, MAX_FRAMES};
+    use super::super::frames::{
+        place_frame, resized_under, screen_of, size_among, Claim, FrameBook, FrameKey, FramePicture,
+        Rect, Screen, MAX_FRAMES,
+    };
 
     const WORK: Rect = Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1400.0 };
     const SECOND: Rect = Rect { x: 2560.0, y: 0.0, w: 1920.0, h: 1040.0 };
+    const HOME: Screen = Screen { work: WORK, scale: 1.0 };
     const PLAYER: Rect = Rect { x: 100.0, y: 100.0, w: 1280.0, h: 817.0 };
     const HD: (f64, f64) = (1920.0, 1080.0);
 
@@ -635,7 +639,7 @@ mod popped_frames {
     fn frames_line_up_at_one_size_without_covering_anything() {
         let mut taken: Vec<Rect> = Vec::new();
         for _ in 0..4 {
-            let rect = place_frame(Some(PLAYER), &[WORK, SECOND], &taken, HD).unwrap();
+            let rect = place_frame(Some(PLAYER), &[HOME, Screen { work: SECOND, scale: 1.0 }], &taken, HD).unwrap();
             assert!(inside(&WORK, &rect) || inside(&SECOND, &rect), "off screen: {rect:?}");
             assert_eq!(rect.overlap(&PLAYER), 0.0, "covers the player: {rect:?}");
             assert!(taken.iter().all(|t| t.overlap(&rect) == 0.0), "covers a frame: {rect:?}");
@@ -651,7 +655,7 @@ mod popped_frames {
         let maximized = Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1400.0 };
         let mut taken: Vec<Rect> = Vec::new();
         for _ in 0..MAX_FRAMES {
-            let rect = place_frame(Some(maximized), &[WORK], &taken, HD).unwrap();
+            let rect = place_frame(Some(maximized), &[HOME], &taken, HD).unwrap();
             assert!(inside(&WORK, &rect));
             assert!(!taken.contains(&rect), "exactly on top of another frame");
             taken.push(rect);
@@ -660,10 +664,52 @@ mod popped_frames {
 
     #[test]
     fn a_small_frame_is_not_blown_up_and_a_tall_one_fits() {
-        let small = place_frame(Some(PLAYER), &[WORK], &[], (320.0, 240.0)).unwrap();
+        let small = place_frame(Some(PLAYER), &[HOME], &[], (320.0, 240.0)).unwrap();
         assert_eq!((small.w, small.h), (320.0, 240.0));
-        let tall = place_frame(Some(PLAYER), &[WORK], &[], (1080.0, 1920.0)).unwrap();
+        let tall = place_frame(Some(PLAYER), &[HOME], &[], (1080.0, 1920.0)).unwrap();
         assert!(inside(&WORK, &tall) && (tall.w / tall.h - 9.0 / 16.0).abs() < 0.01);
+    }
+
+    /// The user's desk: a 4K screen at 125% with a 1080p one at 100% to its left. A frame that
+    /// had to go to the 1080p one was given the others' size in pixels, and Windows made it
+    /// 1.25 times that when it was dragged back to them.
+    const DESK: [Screen; 2] = [
+        Screen { work: Rect { x: 0.0, y: 0.0, w: 3840.0, h: 2100.0 }, scale: 1.25 },
+        Screen { work: Rect { x: -1920.0, y: 509.0, w: 1920.0, h: 1040.0 }, scale: 1.0 },
+    ];
+
+    #[test]
+    fn a_frame_from_another_screen_matches_once_dragged_over() {
+        // The player and one frame fill the 4K screen.
+        let player = Rect { x: 0.0, y: 0.0, w: 3840.0, h: 1300.0 };
+        let first = Rect { x: 8.0, y: 1310.0, w: 1305.0, h: 734.0 };
+        let wall = Rect { x: 1320.0, y: 1310.0, w: 2520.0, h: 790.0 };
+        let next = place_frame(Some(player), &DESK, &[wall, first], (3840.0, 2160.0)).unwrap();
+        assert_eq!(screen_of(&DESK, &next).unwrap(), &DESK[1], "there is only room on the 1080p");
+        let dragged = (next.w * 1.25, next.h * 1.25);
+        assert!((dragged.0 - first.w).abs() < 1.0 && (dragged.1 - first.h).abs() < 1.0, "{dragged:?}");
+    }
+
+    #[test]
+    fn a_dragged_frame_takes_the_size_of_the_frames_around_it() {
+        let there = Rect { x: 100.0, y: 100.0, w: 1305.0, h: 734.0 };
+        let elsewhere = Rect { x: -1900.0, y: 600.0, w: 600.0, h: 337.5 };
+        let tall = Rect { x: 2000.0, y: 100.0, w: 400.0, h: 711.0 };
+        let dragged = Rect { x: 1600.0, y: 900.0, w: 816.0, h: 459.0 };
+        let among = |others: &[Rect], rect: &Rect| size_among(&DESK, &DESK[0], others, rect);
+        assert_eq!(among(&[there, elsewhere, tall], &dragged), Some((1305.0, 734.0)));
+        assert_eq!(among(&[elsewhere, tall], &dragged), None, "nothing of its shape on this screen");
+        assert_eq!(among(&[there], &there), None, "it has that size already");
+    }
+
+    #[test]
+    fn resizing_keeps_the_held_point_under_the_pointer() {
+        let rect = Rect { x: 100.0, y: 100.0, w: 400.0, h: 200.0 };
+        // Held at a quarter of its width, at the very top.
+        let bigger = resized_under(&rect, (800.0, 400.0), (200.0, 100.0));
+        assert_eq!(bigger, Rect { x: 0.0, y: 100.0, w: 800.0, h: 400.0 });
+        // A pointer elsewhere moves it no further than its own edge.
+        assert_eq!(resized_under(&rect, (200.0, 100.0), (9000.0, 0.0)).right(), rect.right());
     }
 
     #[test]
@@ -750,4 +796,53 @@ fn only_conversion_leftovers_are_swept() {
     for name in ["vp-test-1-late", "vp-1-2.mp4", "vp-1-2-3-4.mp4", "vp-1-2-x.mp4", "vp-1--3.mp4", "vp-1-2-3.webm", "clip.mp4"] {
         assert!(!is_transcode_temp(name), "{name}");
     }
+}
+
+// ==============================
+// Recent videos, and why a file cannot be read
+// ==============================
+
+mod recent_videos {
+    use super::super::recent::{listed, remember};
+
+    #[test]
+    fn newest_first_and_each_file_once() {
+        let mut videos = Vec::new();
+        remember(&mut videos, r"C:\a\Clip.mp4", 1);
+        remember(&mut videos, r"C:\a\other.mp4", 2);
+        remember(&mut videos, "c:/a/clip.mp4", 3);
+        let paths: Vec<_> = videos.iter().map(|video| (video.path.as_str(), video.opened_ms)).collect();
+        assert_eq!(paths, [(r"c:\a\clip.mp4", 3), (r"C:\a\other.mp4", 2)]);
+    }
+
+    #[test]
+    fn a_missing_file_is_left_out_but_not_forgotten() {
+        let mut videos = Vec::new();
+        for n in 0..100 {
+            remember(&mut videos, &format!(r"C:\{n}.mp4"), n);
+        }
+        assert_eq!(videos.len(), 60);
+        let shown = listed(videos.clone(), |path| path.to_str() != Some(r"C:\99.mp4"));
+        assert_eq!((shown.len(), shown[0].path.as_str()), (20, r"C:\98.mp4"));
+        assert_eq!(videos[0].path, r"C:\99.mp4");
+    }
+}
+
+#[test]
+fn an_unreadable_file_says_why() {
+    let folder = std::env::temp_dir().join(format!("vp-problem-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("clip.mp4");
+    assert!(file_problem(&file).unwrap().contains("moved, renamed or deleted"));
+    fs::write(&file, b"").unwrap();
+    assert!(file_problem(&file).unwrap().contains("empty"));
+    fs::write(&file, b"video").unwrap();
+    assert_eq!(file_problem(&file), None);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _held = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        assert!(file_problem(&file).unwrap().contains("another program"));
+    }
+    let _ = fs::remove_dir_all(&folder);
 }

@@ -368,7 +368,15 @@ body.has-video #empty-state {
   color: var(--text-muted);
 }
 
-#btn-open-empty {
+#empty-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+}
+
+#btn-open-empty,
+#btn-recent-empty {
   background: none;
   border: none;
   color: var(--text);
@@ -378,8 +386,126 @@ body.has-video #empty-state {
   transition: background 0.1s, color 0.1s;
 }
 
-#btn-open-empty:hover {
+#btn-open-empty:hover,
+#btn-recent-empty:hover {
   background: var(--btn-hover);
+}
+
+/* ==============================
+   Recently Opened
+============================== */
+#recent-panel[hidden],
+#recent-panel [hidden] {
+  display: none;
+}
+
+#recent-panel {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;         /* opens above its button in the control bar */
+  width: 400px;
+  max-width: calc(100% - 24px);
+  max-height: min(520px, calc(100% - 24px));
+  display: flex;
+  flex-direction: column;
+  background: var(--s-panel, #141414);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6);
+  font-size: 12px;
+  cursor: default;
+  z-index: 70;
+}
+
+/* In an empty player its button is in the middle, and so is the panel. */
+body:not(.has-video) #recent-panel {
+  right: auto;
+  bottom: auto;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+
+#recent-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 8px 7px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+#recent-head span {
+  flex: 1;
+}
+
+#recent-head button {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+}
+
+#recent-head button:hover {
+  background: var(--btn-hover);
+  color: var(--text);
+}
+
+#recent-list {
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-color: var(--s-thumb, #414141) transparent;
+  padding: 4px;
+}
+
+#recent-list button {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 1px 12px;
+  width: 100%;
+  padding: 6px 8px;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+}
+
+#recent-list button:hover,
+#recent-list button:focus-visible {
+  background: var(--btn-hover);
+}
+
+#recent-panel :focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+#recent-list .recent-name {
+  grid-column: 1 / -1;
+}
+
+#recent-list .recent-name,
+#recent-list .recent-folder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#recent-list .recent-folder,
+#recent-list .recent-when,
+#recent-none {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+#recent-none {
+  padding: 14px 12px;
+  text-align: center;
 }
 
 /* ==============================
@@ -1181,6 +1307,19 @@ video::cue {
 
 @media (max-width: 350px) {
   #control-bar #btn-pop-frame { display: none; }
+}
+
+/* Where even that leaves no room for the clock button, its key (R) remains. */
+@media (max-width: 440px) {
+  #control-bar #btn-recent { display: none; }
+}
+
+@media (max-width: 700px) {
+  body.section-loop-active #control-bar #btn-recent { display: none; }
+}
+
+@media (max-width: 1110px) {
+  body.has-frames.section-loop-active #control-bar #btn-recent { display: none; }
 }
 
 /* ==============================

@@ -2,9 +2,11 @@
 //! for looking at one closely or holding several side by side.
 //!
 //! The windows are shaped after the floating image windows of clipboard-manager-tauri and
-//! super-image-viewer (undecorated, on top, edge-drag, wheel zoom, close with their owner),
-//! with one deliberate difference: a frame window never takes the focus when it opens.
-//! Picking frames is step, pop, step, pop — the keys have to stay with the player.
+//! super-image-viewer (undecorated, edge-drag, wheel zoom, close with their owner), with two
+//! deliberate differences. A frame window never takes the focus when it opens: picking frames
+//! is step, pop, step, pop — the keys have to stay with the player. And it is an ordinary
+//! window, not one kept on top of everything: focusing the player brings its frames forward
+//! with it (`raise_with_player`), and other programs cover both.
 //!
 //! A pop-out is two calls. `frame_claim` settles whether this frame may open at all (it is
 //! not already out, there is room under the limit) and reserves its slot, before the page
@@ -61,6 +63,17 @@ struct FrameEntry {
     path: Option<PathBuf>,
     /// Where it is about to appear, between being built and being shown.
     opening_at: Option<Rect>,
+    /// The size this module last gave it and the screen it was on then (see `settle`).
+    settled: Option<Settled>,
+}
+
+#[derive(Clone, Copy)]
+struct Settled {
+    /// In logical pixels, which is what stays the same when Windows moves a window to a
+    /// screen of another scale.
+    size: (f64, f64),
+    /// The screen's top-left corner, to tell screens apart.
+    screen: (f64, f64),
 }
 
 /// What the player says about a frame when claiming its slot.
@@ -110,6 +123,7 @@ impl FrameBook {
             picture,
             path: None,
             opening_at: None,
+            settled: None,
         });
         Claim::New(label)
     }
@@ -384,7 +398,7 @@ fn build_frame_window(app: &AppHandle, label: &str) -> Result<(), String> {
         .collect();
     let target = place_frame(
         visible_rect(&owner),
-        &work_areas(&owner),
+        &screens(&owner),
         &taken,
         (f64::from(picture.width.max(1)), f64::from(picture.height.max(1))),
     )
@@ -395,13 +409,14 @@ fn build_frame_window(app: &AppHandle, label: &str) -> Result<(), String> {
         .decorations(false)
         .resizable(true)
         .shadow(true)
-        .always_on_top(load_settings(app).frames_on_top.unwrap_or(true))
+        .always_on_top(load_settings(app).frames_pinned.unwrap_or(false))
         .background_color(tauri::utils::config::Color(11, 11, 11, 255))
         // Hidden until it is where it belongs, and shown without activating it.
         .visible(false)
         .focused(false)
         .build()
         .map_err(|error| format!("Failed to create the frame window: {error}"))?;
+    settle_after_drags(&window);
     set_visible_rect(&window, &target);
     // Building runs a nested message loop, so "close all" or closing the player can happen
     // inside it — when this window could not be found to be closed, only its slot dropped.
@@ -434,8 +449,150 @@ fn show_frame_window(app: &AppHandle, label: &str) {
     if let (Some(target), Some(window)) = (target, app.get_webview_window(label)) {
         set_visible_rect(&window, &target);
         let _ = window.show();
+        raise_without_focus(&window);
+        remember_settled(app, label, &window);
     }
 }
+
+fn remember_settled(app: &AppHandle, label: &str, window: &WebviewWindow) {
+    let settled = visible_rect(window).and_then(|rect| {
+        let screens = screens(window);
+        let screen = screen_of(&screens, &rect)?;
+        let scale = window.scale_factor().unwrap_or(screen.scale);
+        Some(Settled {
+            size: (rect.w / scale, rect.h / scale),
+            screen: (screen.work.x, screen.work.y),
+        })
+    });
+    if let Ok(mut book) = app.state::<AppState>().frames.lock() {
+        if let Some(entry) = book.entries.iter_mut().find(|entry| entry.label == label) {
+            entry.settled = settled;
+        }
+    }
+}
+
+/// A drag of this frame has ended. On another screen than before, it takes the size of the
+/// frames already there: Windows only rescales it by the difference in scale, and one that
+/// was opened smaller for lack of room would stay the odd one out. A frame whose size the
+/// user has set by hand keeps it.
+fn settle(app: &AppHandle, label: &str) {
+    let Some(window) = app.get_webview_window(label) else { return };
+    let Some(rect) = visible_rect(&window) else { return };
+    let screens = screens(&window);
+    let Some(screen) = screen_of(&screens, &rect) else { return };
+    let (before, others) = {
+        let state = app.state::<AppState>();
+        let Ok(book) = state.frames.lock() else { return };
+        let before = book.entry(label).and_then(|entry| entry.settled);
+        let others = book.labels(None).into_iter().filter(|other| other != label);
+        (before, others.collect::<Vec<_>>())
+    };
+    let Some(before) = before else { return };
+    let scale = window.scale_factor().unwrap_or(screen.scale);
+    let size = (rect.w / scale, rect.h / scale);
+    if !same_size(size, before.size) || before.screen == (screen.work.x, screen.work.y) {
+        return;
+    }
+    let neighbours: Vec<Rect> = others
+        .iter()
+        .filter_map(|other| app.get_webview_window(other))
+        .filter_map(|other| visible_rect(&other))
+        .collect();
+    if let Some(size) = size_among(&screens, screen, &neighbours, &rect) {
+        set_visible_rect(&window, &resized_under(&rect, size, cursor_position()));
+    }
+    remember_settled(app, label, &window);
+}
+
+/// Within what rounding to whole pixels, there and back between scales, can add up to.
+fn same_size(a: (f64, f64), b: (f64, f64)) -> bool {
+    (a.0 - b.0).abs() <= 3.0 && (a.1 - b.1).abs() <= 3.0
+}
+
+/// The size of the newest frame on `screen` with the shape of `rect`, unless `rect` has it.
+pub(crate) fn size_among(
+    screens: &[Screen],
+    screen: &Screen,
+    others: &[Rect],
+    rect: &Rect,
+) -> Option<(f64, f64)> {
+    let peer = others.iter().rev().find(|other| {
+        same_shape(other, rect.w / rect.h)
+            && screen_of(screens, other).is_some_and(|its| its.work == screen.work)
+    })?;
+    let size = (peer.w, peer.h);
+    ((size.0 - rect.w).abs() > 1.0 || (size.1 - rect.h).abs() > 1.0).then_some(size)
+}
+
+/// `rect` at another size, with the same point of it still under the pointer.
+pub(crate) fn resized_under(rect: &Rect, (w, h): (f64, f64), pointer: (f64, f64)) -> Rect {
+    let at_x = ((pointer.0 - rect.x) / rect.w).clamp(0.0, 1.0);
+    let at_y = ((pointer.1 - rect.y) / rect.h).clamp(0.0, 1.0);
+    Rect { x: rect.x + at_x * (rect.w - w), y: rect.y + at_y * (rect.h - h), w, h }
+}
+
+#[cfg(windows)]
+fn cursor_position() -> (f64, f64) {
+    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut point) };
+    (f64::from(point.x), f64::from(point.y))
+}
+
+#[cfg(not(windows))]
+fn cursor_position() -> (f64, f64) {
+    (0.0, 0.0)
+}
+
+/// Calls `settle` each time the user lets go of this frame. Windows says so with
+/// WM_EXITSIZEMOVE, which tao does not pass on.
+#[cfg(windows)]
+fn settle_after_drags(window: &WebviewWindow) {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{WM_EXITSIZEMOVE, WM_NCDESTROY},
+        },
+    };
+    const ID: usize = 0x5650_4652;
+
+    unsafe extern "system" fn hear(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        label: usize,
+    ) -> LRESULT {
+        let result = DefSubclassProc(hwnd, message, wparam, lparam);
+        match message {
+            WM_EXITSIZEMOVE => {
+                let label = (*(label as *const String)).clone();
+                // On a later turn of the event loop: a rescale from the drag may be pending.
+                thread::spawn(move || on_main_thread(move |app| settle(app, &label)));
+            }
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(hear), id);
+                drop(Box::from_raw(label as *mut String));
+            }
+            _ => {}
+        }
+        result
+    }
+
+    if let Ok(hwnd) = window.hwnd() {
+        let label = Box::into_raw(Box::new(window.label().to_string()));
+        unsafe {
+            if SetWindowSubclass(hwnd.0 as HWND, Some(hear), ID, label as usize) == 0 {
+                drop(Box::from_raw(label));
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn settle_after_drags(_window: &WebviewWindow) {}
 
 /// What the window visibly covers, in physical screen pixels. The outer rect is larger: an
 /// undecorated window keeps an invisible resize border. None while minimized.
@@ -475,26 +632,45 @@ fn set_visible_rect(window: &WebviewWindow, target: &Rect) {
     }
 }
 
-/// Every monitor's work area, the player's own monitor first, then by distance from it.
-fn work_areas(owner: &WebviewWindow) -> Vec<Rect> {
-    let to_rect = |monitor: &tauri::Monitor| {
+/// Every monitor, the window's own first, then by distance from it.
+fn screens(window: &WebviewWindow) -> Vec<Screen> {
+    let to_screen = |monitor: &tauri::Monitor| {
         let work = monitor.work_area();
-        Rect {
-            x: f64::from(work.position.x),
-            y: f64::from(work.position.y),
-            w: f64::from(work.size.width),
-            h: f64::from(work.size.height),
+        Screen {
+            work: Rect {
+                x: f64::from(work.position.x),
+                y: f64::from(work.position.y),
+                w: f64::from(work.size.width),
+                h: f64::from(work.size.height),
+            },
+            scale: monitor.scale_factor(),
         }
     };
-    let mut areas: Vec<Rect> =
-        owner.available_monitors().unwrap_or_default().iter().map(to_rect).collect();
-    if let Ok(Some(home)) = owner.current_monitor() {
-        let home = to_rect(&home);
-        areas.sort_by(|a, b| a.gap_to(&home).total_cmp(&b.gap_to(&home)));
-        areas.retain(|area| *area != home);
-        areas.insert(0, home);
+    let mut screens: Vec<Screen> =
+        window.available_monitors().unwrap_or_default().iter().map(to_screen).collect();
+    if let Ok(Some(home)) = window.current_monitor() {
+        let home = to_screen(&home);
+        screens.sort_by(|a, b| a.work.gap_to(&home.work).total_cmp(&b.work.gap_to(&home.work)));
+        screens.retain(|screen| *screen != home);
+        screens.insert(0, home);
     }
-    areas
+    screens
+}
+
+/// The screen most of `rect` is on.
+pub(crate) fn screen_of<'a>(screens: &'a [Screen], rect: &Rect) -> Option<&'a Screen> {
+    screens.iter().max_by(|a, b| a.work.overlap(rect).total_cmp(&b.work.overlap(rect)))
+}
+
+fn same_shape(rect: &Rect, aspect: f64) -> bool {
+    rect.h > 0.0 && ((rect.w / rect.h) / aspect - 1.0).abs() < 0.03
+}
+
+/// A monitor's work area and its display scale (1.25 = 125%).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Screen {
+    pub(crate) work: Rect,
+    pub(crate) scale: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -532,19 +708,22 @@ impl Rect {
 /// neither, so frames land next to each other ready to compare.
 ///
 /// A frame of the same shape as the last one takes that one's size — two stills are only
-/// comparable at the same size — even if that means another monitor. Otherwise it opens at
-/// up to a third of the screen, shrinking to stay on the player's monitor. With no free spot
+/// comparable at the same size — even if that means another monitor. Same size is meant as
+/// Windows scales it: a 125% screen's 1250 px are 1000 on a 100% one, and dragging a frame
+/// from one to the other then makes it match. (At equal pixels it grew 1.25x on the way
+/// back, larger than the frames it had been sized after.) Otherwise it opens at up to a
+/// third of the screen, shrinking to stay on the player's monitor. With no free spot
 /// anywhere it goes where it covers least.
 pub(crate) fn place_frame(
     player: Option<Rect>,
-    works: &[Rect],
+    screens: &[Screen],
     taken: &[Rect],
     natural: (f64, f64),
 ) -> Option<Rect> {
     const SCREEN_SHARE: f64 = 0.34;
     const SHRINK: [f64; 4] = [1.0, 0.85, 0.7, 0.55];
 
-    let home = works.first()?;
+    let home = &screens.first()?.work;
     let aspect = natural.0 / natural.1;
     let default_size = |work: &Rect| {
         let fit = (work.w * SCREEN_SHARE / natural.0)
@@ -552,25 +731,26 @@ pub(crate) fn place_frame(
             .min(1.0);
         (natural.0 * fit, natural.1 * fit)
     };
-    let last_size = taken
-        .last()
-        .filter(|last| last.h > 0.0 && ((last.w / last.h) / aspect - 1.0).abs() < 0.03)
-        .map(|last| (last.w, last.h));
+    let last = taken.last().filter(|last| same_shape(last, aspect));
+    let last_size = |screen: &Screen| {
+        let last = last?;
+        let by = screen.scale / screen_of(screens, last)?.scale;
+        Some((last.w * by, last.h * by))
+    };
 
     let mut obstacles = taken.to_vec();
     obstacles.extend(player);
     let anchor = player.unwrap_or(*home);
 
-    if let Some(size) = last_size {
-        for work in works {
-            if let Some((covered, rect)) = best_spot(work, &obstacles, &anchor, size) {
-                if covered <= 0.0 {
-                    return Some(rect);
-                }
+    for screen in screens {
+        let Some(size) = last_size(screen) else { break };
+        if let Some((covered, rect)) = best_spot(&screen.work, &obstacles, &anchor, size) {
+            if covered <= 0.0 {
+                return Some(rect);
             }
         }
     }
-    for work in works {
+    for Screen { work, .. } in screens {
         let (w, h) = default_size(work);
         for shrink in SHRINK {
             if let Some((covered, rect)) =
@@ -582,10 +762,11 @@ pub(crate) fn place_frame(
             }
         }
     }
-    works
+    screens
         .iter()
-        .filter_map(|work| {
-            best_spot(work, &obstacles, &anchor, last_size.unwrap_or_else(|| default_size(work)))
+        .filter_map(|screen| {
+            let size = last_size(screen).unwrap_or_else(|| default_size(&screen.work));
+            best_spot(&screen.work, &obstacles, &anchor, size)
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, rect)| rect)
@@ -692,15 +873,15 @@ pub(crate) async fn frame_copy(label: String) -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) fn frames_on_top(app: AppHandle) -> bool {
-    load_settings(&app).frames_on_top.unwrap_or(true)
+    load_settings(&app).frames_pinned.unwrap_or(false)
 }
 
 /// One choice for all frames, remembered — as in clipboard-manager-tauri.
 #[tauri::command]
 pub(crate) fn frames_toggle_on_top(app: AppHandle, window: WebviewWindow) -> Result<bool, String> {
     let mut settings = load_settings(&app);
-    let on_top = !settings.frames_on_top.unwrap_or(true);
-    settings.frames_on_top = Some(on_top);
+    let on_top = !settings.frames_pinned.unwrap_or(false);
+    settings.frames_pinned = Some(on_top);
     save_settings(&app, &settings)?;
     // tao activates a window whose flags change, so the one that was clicked goes last.
     for label in all_labels(&app, None) {
@@ -735,7 +916,7 @@ pub(crate) fn frames_toggle_minimized(app: AppHandle) {
     let any_visible = frames.iter().any(|frame| window_is_minimized(frame) == Some(false));
     for frame in &frames {
         if !any_visible {
-            show_window(frame, SW_SHOWNOACTIVATE);
+            raise_without_focus(frame);
         } else if window_is_minimized(frame) == Some(false) {
             show_window(frame, SW_SHOWMINNOACTIVE);
         }
@@ -794,6 +975,43 @@ fn show_window(window: &WebviewWindow, command: i32) {
 #[cfg(not(windows))]
 fn show_window(window: &WebviewWindow, command: i32) {
     let _ = if command == SW_SHOWNOACTIVATE { window.unminimize() } else { window.minimize() };
+}
+
+/// The player window `owner` got the focus: its frames come forward with it, the way they
+/// lay over each other. Minimized ones stay away.
+pub(crate) fn raise_with_player(app: &AppHandle, owner: &str) {
+    let Some(player) = app.get_webview_window(owner) else { return };
+    let frames: Vec<WebviewWindow> = all_labels(app, Some(owner))
+        .iter()
+        .filter_map(|label| app.get_webview_window(label))
+        .filter(|frame| window_is_minimized(frame) == Some(false) && frame.is_visible().unwrap_or(false))
+        .collect();
+    if frames.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetTopWindow, GetWindow, GW_HWNDNEXT,
+        };
+        let handle = |window: &WebviewWindow| window.hwnd().map(|hwnd| hwnd.0 as isize).unwrap_or(0);
+        // The focus may have moved on since, and Windows raises nothing for a background app.
+        if unsafe { GetForegroundWindow() } as isize != handle(&player) {
+            return;
+        }
+        // Front to back, then raised from the back, so that they keep their order.
+        let mut order: Vec<&WebviewWindow> = Vec::new();
+        let mut next = unsafe { GetTopWindow(std::ptr::null_mut()) };
+        while !next.is_null() && order.len() < frames.len() {
+            order.extend(frames.iter().find(|frame| handle(frame) == next as isize));
+            next = unsafe { GetWindow(next, GW_HWNDNEXT) };
+        }
+        for frame in order.iter().rev() {
+            raise_without_focus(frame);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = player;
 }
 
 /// Restore a frame if it is minimized and bring it above its neighbours, leaving the focus

@@ -221,6 +221,7 @@ async function loadFile(filePath, forcePlay = false, fromNavigation = false, how
   if (revision) fileUrl += (fileUrl.includes('?') ? '&' : '?') + 'rev=' + revision;
 
   resetTimeModel();
+  resetRecovery(forcePlay || state.autoplaySwitched);
   clearSubtitles();
   updateTimelineDisplay();
   loadedHow = how;
@@ -314,6 +315,15 @@ function flushNavigation() {
 // ==============================
 function togglePlayPause() {
   if (!video.src) return;
+  if (recovery.active) {          // it carries on, or not, once the file is open again
+    recovery.play = !recovery.play;
+    updatePlayBtn();
+    return;
+  }
+  if (recovery.failed) {
+    recoverSource({ again: true, play: true });
+    return;
+  }
   if (video.paused) {
     if (state.sectionLoop && isFinite(video.duration) && video.currentTime >= state.sectionEnd - 0.1) {
       video.currentTime = state.sectionStart;
@@ -333,7 +343,7 @@ function canSeek() {
 }
 
 function updatePlayBtn() {
-  btnPlay.textContent = video.paused ? '\u25B6' : '\u23F8';
+  btnPlay.textContent = (recovery.active ? !recovery.play : video.paused) ? '\u25B6' : '\u23F8';
 }
 
 function playVideoWhenReady(sequence = loadSequence) {
@@ -400,13 +410,16 @@ function noteTimeOrigin() {
 // Seconds of content available, or null when the media has not said.
 function playableDuration() {
   const duration = video.duration;
+  // While a lost file is opened again its length has not changed.
+  if (recovery.active && !(duration > 0)) return recovery.span;
   if (!duration || !isFinite(duration) || isNaN(duration)) return null;
   const span = duration - state.timeOrigin;
   return span > 0 ? span : duration;
 }
 
 function playablePosition() {
-  return clamp(video.currentTime - state.timeOrigin, 0, playableDuration() ?? Infinity);
+  const time = recovery.active ? recovery.at : video.currentTime;
+  return clamp(time - state.timeOrigin, 0, playableDuration() ?? Infinity);
 }
 
 // Maps a 0-1 fraction of the bar onto a real currentTime.
@@ -899,6 +912,123 @@ async function openFileDialog() {
 }
 
 // ==============================
+// Recently Opened
+// ==============================
+// The list is read, and its titles put into the page, only when the user asks for it.
+const btnRecent      = document.getElementById('btn-recent');
+const btnRecentEmpty = document.getElementById('btn-recent-empty');
+const btnRecentClear = document.getElementById('btn-recent-clear');
+const recentPanel    = document.getElementById('recent-panel');
+const recentList     = document.getElementById('recent-list');
+const recentNone     = document.getElementById('recent-none');
+
+// Going through a folder with N or autoplay is not opening each video on the way: those
+// count once they have been stayed with.
+const RECENT_AFTER_MS = 5000;
+let recentTimer = null;
+let recentNoted = null;
+
+video.addEventListener('loadeddata', () => {
+  const path = state.filePath;
+  clearTimeout(recentTimer);
+  if (!path || path === recentNoted) return;
+  const note = () => {
+    recentNoted = path;
+    window.videoAPI.addRecentVideo(path);
+  };
+  if (loadedHow === 'open') note();
+  else recentTimer = setTimeout(() => { if (state.filePath === path) note(); }, RECENT_AFTER_MS);
+});
+
+function formatOpened(ms) {
+  const then = new Date(ms);
+  const today = new Date().setHours(0, 0, 0, 0);
+  const time = `${then.getHours()}:${String(then.getMinutes()).padStart(2, '0')}`;
+  if (ms >= today) return time;
+  if (ms >= today - 86400000) return `Yesterday ${time}`;
+  const year = then.getFullYear() === new Date().getFullYear() ? undefined : 'numeric';
+  return then.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year });
+}
+
+function recentRow({ path, openedMs }) {
+  const row = document.createElement('button');
+  const parts = path.split(/[\\/]/);
+  for (const [name, text] of [['name', parts.pop()], ['folder', parts.pop()], ['when', formatOpened(openedMs)]]) {
+    const span = document.createElement('span');
+    span.className = `recent-${name}`;
+    span.textContent = text;
+    row.append(span);
+  }
+  row.title = path;
+  row.addEventListener('click', () => {
+    hideRecent();
+    loadFile(path);
+  });
+  return row;
+}
+
+let recentAsked = 0;   // so that a slow answer does not reopen a list closed meanwhile
+
+async function toggleRecent() {
+  if (!recentPanel.hidden) { hideRecent(); return; }
+  const asked = ++recentAsked;
+  const videos = await window.videoAPI.recentVideos().catch((error) => {
+    console.error('[video-player] recent videos:', error);
+    return [];
+  });
+  if (asked !== recentAsked) return;
+  showHelp(null);
+  const others = videos.filter(({ path }) => !samePath(path, state.filePath));
+  recentList.replaceChildren(...others.map(recentRow));
+  recentNone.hidden = others.length > 0;
+  btnRecentClear.hidden = others.length === 0;
+  btnRecentClear.textContent = 'Clear list';
+  recentPanel.hidden = false;
+  recentList.scrollTop = 0;
+  btnRecent.classList.add('active');
+  recentList.querySelector('button')?.focus({ preventScroll: true });
+}
+
+function hideRecent() {
+  recentAsked++;
+  recentPanel.hidden = true;
+  recentList.replaceChildren();
+  btnRecent.classList.remove('active');
+}
+
+document.getElementById('btn-recent-close').addEventListener('click', hideRecent);
+btnRecentClear.addEventListener('click', async () => {
+  if (btnRecentClear.textContent === 'Clear list') {
+    btnRecentClear.textContent = 'Clear all of it?';
+    return;
+  }
+  await window.videoAPI.clearRecentVideos().catch(console.error);
+  recentNoted = null;
+  hideRecent();
+});
+
+// The keys belong to the list while it is open and holds the focus.
+recentPanel.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  const rows = [...recentList.children];
+  const at = rows.indexOf(document.activeElement);
+  const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: rows.length - 1 }[e.key];
+  if (to !== undefined) {
+    e.preventDefault();
+    rows[clamp(to, 0, rows.length - 1)]?.focus();
+  } else if (e.key === 'Escape' || e.key.toLowerCase() === 'r') {
+    e.preventDefault();
+    hideRecent();
+  } else if (!['Enter', ' ', 'Tab'].includes(e.key)) {
+    return;
+  }
+  e.stopPropagation();
+});
+for (const type of ['mousedown', 'pointerdown', 'click', 'wheel']) {
+  recentPanel.addEventListener(type, (e) => e.stopPropagation());
+}
+
+// ==============================
 // Popped-out Frames
 // ==============================
 // The frame on screen, in a floating window of its own (frame-view.html) — to look at
@@ -1028,6 +1158,10 @@ async function cancelActiveTranscode(message) {
 async function enterHiddenWindowState() {
   if (state.closing) return;
 
+  if (recovery.active && recovery.play) {
+    state.pausedForHiddenWindow = true;
+    recovery.play = false;
+  }
   if (video.src && !video.paused && !video.ended) {
     state.pausedForHiddenWindow = true;
     video.pause();
@@ -1756,7 +1890,7 @@ const btnFineSeek = document.getElementById('btn-fine-seek');
 function updateFineVisibility() {
   const show = !!video.src &&
     !document.body.classList.contains('fine-hidden') &&
-    (video.paused || isScrubbing);
+    ((video.paused && !(recovery.active && recovery.play)) || isScrubbing);
   if (document.body.classList.contains('fine-show') === show) return;
   document.body.classList.toggle('fine-show', show);
   if (show) scheduleFineDraw();
@@ -1875,10 +2009,135 @@ function sampleVideo() {
   };
 }
 
+// A seek that never lands is the same trouble with no error to show for it: the read it
+// waits for does not come back. Not counted while a bar is held, where every move is a new
+// seek. A disk that has to wake up first takes less than this.
+const SEEK_STUCK_TICKS = 20;     // 10 s
+let seekStuckTicks = 0;
+video.addEventListener('seeked', () => { seekStuckTicks = 0; });
+
 setInterval(() => {
   const reason = watchdogStep(Date.now(), sampleVideo());
   if (reason) recoverPlayback(reason);
+
+  const waiting = video.seeking && !video.error && !recovery.active && !isScrubbing && !fine.drag;
+  seekStuckTicks = waiting ? seekStuckTicks + 1 : 0;
+  if (seekStuckTicks >= SEEK_STUCK_TICKS) {
+    seekStuckTicks = 0;
+    window.videoAPI.logSourceFailure(sourcePath(), `seek to ${video.currentTime.toFixed(2)} s never landed`);
+    recoverSource();
+  }
 }, WATCHDOG_INTERVAL);
+
+// ==============================
+// Lost Source
+// ==============================
+// One failed read ends a <video> for good. The element keeps its `src` and its length but
+// shows nothing, and seeking or playing does nothing, even when the file is readable again a
+// moment later (measured: a file out of reach for 1.5 s). Going back to the start is where
+// that bites: the start has long left the element's buffer and is read from disk again.
+//
+// So the file is opened again, at the place that was asked for, playing if it was playing.
+// If it cannot be read, the user is told why, and the next press of play or seek tries again.
+const RECOVERY_DELAYS = [0, 300, 900, 2000, 4000];   // ms to wait before each try
+const RECOVERY_QUIET = 20000;    // ms without trouble after which it gets all its tries again
+
+const recovery = {
+  active: false,      // from the failure until a picture is back
+  failed: false,      // given up, until the user asks for something
+  timer: null,
+  tries: 0,
+  lastAt: -Infinity,
+  at: 0,              // where to come back to
+  play: false,        // and whether playing
+  span: null,         // the length to draw meanwhile
+};
+let sourceWorked = false;        // this video has shown a picture
+let playIntent = false;          // `paused` cannot tell: the failure itself sets it
+
+const sourcePath = () => state.tempFile ?? state.filePath;
+
+function resetRecovery(willPlay) {
+  clearTimeout(recovery.timer);
+  recovery.active = recovery.failed = false;
+  recovery.tries = 0;
+  recovery.lastAt = -Infinity;
+  sourceWorked = false;
+  playIntent = willPlay;
+}
+
+// False when it has been tried enough.
+function recoverSource({ again = false, play = playIntent } = {}) {
+  if (!state.filePath) return false;
+  const now = performance.now();
+  if (again || now - recovery.lastAt > RECOVERY_QUIET) recovery.tries = 0;
+  if (recovery.tries >= RECOVERY_DELAYS.length) return false;
+  if (!recovery.active) {
+    recovery.at = video.currentTime;
+    recovery.play = play;
+    recovery.span = playableDuration();
+  }
+  recovery.active = true;
+  recovery.failed = false;
+  recovery.lastAt = now;
+  clearTimeout(recovery.timer);
+  recovery.timer = setTimeout(reopenSource, RECOVERY_DELAYS[recovery.tries++], loadSequence);
+  updatePlayBtn();
+  return true;
+}
+
+async function reopenSource(sequence) {
+  const path = sourcePath();
+  const problem = await window.videoAPI.videoFileProblem(path);
+  if (sequence !== loadSequence || !recovery.active) return;
+  if (problem) {
+    if (recoverSource()) showSourceProblem(problem);
+    else giveUpSource(problem);
+    return;
+  }
+  // A new address: under the old one Chromium may go on using what it has of the failed read.
+  const url = await window.videoAPI.getFileUrl(path);
+  loadedHow = 'auto';
+  video.src = url + (url.includes('?') ? '&' : '?') + 'rev=' + Date.now();
+  video.load();
+  video.playbackRate = state.playbackRate;
+}
+
+function showSourceProblem(problem) {
+  filenameDisplay.textContent = '\u26A0 ' + problem[0].toUpperCase() + problem.slice(1);
+}
+
+function giveUpSource(problem) {
+  recovery.active = false;
+  recovery.failed = true;
+  showSourceProblem(problem);
+  showFrameToast(`Cannot play: ${problem}. Press play to try again`);
+  updatePlayBtn();
+  updateFineVisibility();
+}
+
+video.addEventListener('loadedmetadata', () => {
+  if (recovery.active) video.currentTime = recovery.at;
+});
+video.addEventListener('loadeddata', () => {
+  sourceWorked = true;
+  if (!recovery.active) return;
+  recovery.active = false;
+  filenameDisplay.textContent = fileNameOf(state.filePath);
+  if (recovery.play) video.play().catch(() => {});
+  updatePlayBtn();
+  updateFineVisibility();
+});
+video.addEventListener('play', () => { playIntent = true; });
+video.addEventListener('pause', () => {
+  if (!video.error && !recovery.active) playIntent = false;
+});
+// A seek on the dead element still moves its currentTime: that is where the user wants to be.
+video.addEventListener('seeking', () => {
+  if (!video.error) return;
+  if (recovery.active) recovery.at = video.currentTime;
+  else if (recovery.failed) recoverSource({ again: true });
+});
 
 // ==============================
 // Subtitles (sidecar files)
@@ -2034,6 +2293,23 @@ video.addEventListener('error', async () => {
   const err = video.error;
   if (!err) return;
   const sequence = loadSequence;
+  window.videoAPI.logSourceFailure(sourcePath(),
+    `error ${err.code} at ${video.currentTime.toFixed(2)} s: ${err.message}`);
+
+  // A failed read says nothing against the file; open it again. The same goes for a video
+  // that breaks off after having played, once: if it does so again, the file is to blame.
+  const quiet = performance.now() - recovery.lastAt > RECOVERY_QUIET;
+  if ((err.code === 2 || (sourceWorked && quiet)) && recoverSource()) return;
+
+  // A file that is not there fails as "unsupported"; it was taken for a codec problem.
+  const problem = await window.videoAPI.videoFileProblem(sourcePath());
+  if (sequence !== loadSequence) return;
+  if (problem || err.code === 2) {
+    if (problem && recoverSource()) showSourceProblem(problem);
+    else giveUpSource(problem || 'the file could not be read');
+    return;
+  }
+  recovery.active = false;
 
   let detail = '';
 
@@ -2046,16 +2322,12 @@ video.addEventListener('error', async () => {
     if (sequence !== loadSequence) return;
   }
 
-  // MediaError codes: 1=aborted, 2=network, 3=decode, 4=not supported
+  // MediaError codes: 1=aborted, 2=read failed (above), 3=decode, 4=not supported
   let msg;
   if (err.code === 4) {
     msg = detail ? `Unsupported codec: ${detail}` : 'Unsupported format or codec';
   } else if (err.code === 3) {
     msg = detail ? `Decode error (${detail})` : 'Corrupted file or unsupported codec';
-  } else if (err.code === 2) {
-    msg = 'Network error loading video';
-    filenameDisplay.textContent = '\u26A0 ' + msg;
-    return;
   } else {
     msg = detail || 'Cannot play this video';
   }
@@ -2114,6 +2386,7 @@ async function startTranscode() {
     const sequence = ++loadSequence;
     filenameDisplay.textContent = fileNameOf(state.filePath);   // it said why it had to convert
     resetTimeModel();
+    resetRecovery(true);
     updateTimelineDisplay();
     video.src = fileUrl;
     video.load();
@@ -2146,7 +2419,7 @@ video.addEventListener('ratechange', () => {
 let videoPointerDownAt = 0;
 video.addEventListener('pointerdown', () => { videoPointerDownAt = Date.now(); });
 video.addEventListener('click', () => {
-  // A click that only dismissed the Keys & mouse panel is not a play/pause.
+  // A click that only dismissed a panel is not a play/pause.
   if (helpDismissClick) { helpDismissClick = false; return; }
   if ((state.zoomFill || state.zoom > 1) && panMoved) return;
   if (Date.now() - videoPointerDownAt <= 300) togglePlayPause();
@@ -2173,6 +2446,7 @@ seekbar.addEventListener('input', () => {
   if (state.sectionLoop) {
     t = Math.max(state.sectionStart, Math.min(state.sectionEnd, t));
   }
+  if (recovery.active) recovery.at = t;
   video.currentTime = t;
   if (isScrubbing) {
     scrubTime = t;
@@ -2583,6 +2857,8 @@ btnPrev.addEventListener('click', () => navigateFolder(-1));
 btnNext.addEventListener('click', () => navigateFolder(1));
 btnOpen.addEventListener('click', openFileDialog);
 btnOpenEmpty.addEventListener('click', openFileDialog);
+btnRecent.addEventListener('click', toggleRecent);
+btnRecentEmpty.addEventListener('click', toggleRecent);
 btnMinimize.addEventListener('click', async () => {
   await enterHiddenWindowState();
   window.videoAPI.minimize();
@@ -2617,6 +2893,7 @@ let helpTab = null;   // the tab on screen; null while the panel is closed
 
 // Each pane scrolls by itself and stays where it was, so going back and forth loses nothing.
 function showHelp(tab) {
+  if (tab !== null) hideRecent();
   helpTab = tab;
   helpPanel.hidden = tab === null;
   btnHelp.classList.toggle('active', tab !== null);
@@ -2675,13 +2952,17 @@ document.addEventListener('mousedown', (e) => {
     showHelp(null);
     helpDismissClick = e.target === video;
   }
+  if (!recentPanel.hidden && !btnRecent.contains(e.target) && !btnRecentEmpty.contains(e.target)) {
+    hideRecent();
+    helpDismissClick = e.target === video;
+  }
 });
 
 // ==============================
 // Keyboard Shortcuts
 // ==============================
 // On / off keys act once per press; held down, they flickered at the key-repeat rate.
-const TOGGLE_KEYS = new Set([' ', '?', 'F1', 'a', 'f', 'l', 'm', 'p', 'q', 's', 'z']);
+const TOGGLE_KEYS = new Set([' ', '?', 'F1', 'a', 'f', 'l', 'm', 'p', 'q', 'r', 's', 'z']);
 
 // Whole hundredths: ten steps of 0.1 down from 1 otherwise stop at 1e-16, not silence.
 function steppedVolume(delta) {
@@ -2728,6 +3009,17 @@ document.addEventListener('keydown', async (e) => {
 
     case e.key === 'Escape' && !helpPanel.hidden: {
       showHelp(null);
+      break;
+    }
+
+    case e.key === 'Escape' && !recentPanel.hidden: {
+      hideRecent();
+      break;
+    }
+
+    case (e.key === 'r' || e.key === 'R') && !e.ctrlKey && !e.metaKey && !e.shiftKey: {
+      e.preventDefault();
+      toggleRecent();
       break;
     }
 

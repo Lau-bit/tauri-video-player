@@ -24,9 +24,17 @@ Minimalist desktop video player built with Tauri 2 and vanilla HTML/CSS/JS. Dark
   - every frame's real timestamp comes from `ffprobe`, so frame N is exact — including
     variable-frame-rate recordings — and each landing is checked against the frame
     actually presented. Without ffprobe it falls back to a rate grid and says `~`
+- **Recently opened** — `R`, the clock button, or *Open recent…* in an empty player. No title
+  is shown before the list is opened. A video passed with `N` / `B` or autoplay counts once it
+  has been stayed with for 5 s; one that is not on disk just now is left out
+- **A file that stops being readable** is opened again at the same place by itself. If that
+  does not work, the player says why, and play or a seek tries again. Each case is noted in
+  `%APPDATA%\com.slaur.video-player\source-failures.log`
 - **Popped-out frames** — `E` or the pop-out button opens the frame on screen in its own
   floating window, for a closer look or side-by-side comparison. Frames line up beside the
-  player, leave the focus on it, and open at full resolution. A frame already out is raised
+  player, leave the focus on it, and open at full resolution. Focusing the player brings its
+  frames forward with it; to keep them above everything, right-click one → Always on top. A
+  frame dragged to another monitor takes the size of the frames already there. A frame already out is raised
   instead of opened twice; at most 16 at once (all player windows together). The counter
   button (`Shift+E`) minimizes them all / brings them back, `✕` closes them all, and they
   close with the player window they came from
@@ -67,6 +75,7 @@ npm run check      # syntax-check the JS files
 | `Ctrl+Shift+←` / `Ctrl+Shift+→` | Precision: 10 frames back / forward |
 | `G` | Precision: go to a frame or time |
 | `P` | Precision seek bar on / off — same as the Frame button (remembered) |
+| `R` | Recently opened videos |
 | `E` | Pop out the frame on screen |
 | `Shift+E` | Minimize all popped-out frames / bring them back |
 | `S` | Toggle subtitles (when a sidecar file exists) |
@@ -103,6 +112,7 @@ src-tauri/
     lib.rs        # All Tauri commands — folder listing, ffmpeg transcode,
                   # codec detection (MP4 box parser), settings, window ops
     frames.rs     # Popped-out frame windows — claiming, placement, minimize/close all
+    recent.rs     # The recently opened videos (recent.json)
     clipboard.rs  # Copying a frame as an image
     shared_style.rs # Keeps the theme in step with the other apps — a copy from ../app-styles
     main.rs       # Tauri entry point (calls lib::run)

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder};
 
 mod clipboard;
 mod frames;
+mod recent;
 mod shared_style;
 mod view_log;
 #[cfg(test)]
@@ -76,8 +77,9 @@ struct FolderCacheEntry {
 struct Settings {
     auto_switch: Option<bool>,
     autoplay_switched: Option<bool>,
-    /// Popped-out frames stay above other windows. On unless turned off.
-    frames_on_top: Option<bool>,
+    /// Popped-out frames stay above other windows. Off unless turned on. It was on by default
+    /// under the name `framesOnTop`; that old value is left unread on purpose.
+    frames_pinned: Option<bool>,
 }
 
 /// A window waiting to be built by `drain_open_requests`.
@@ -1460,6 +1462,52 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Why this file cannot be read right now, in words for the user, or None when it can. The
+/// page asks after a video has failed: the element only ever says that a read went wrong.
+#[tauri::command]
+async fn video_file_problem(file_path: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || file_problem(Path::new(&file_path)))
+        .await
+        .unwrap_or(None)
+}
+
+fn file_problem(path: &Path) -> Option<String> {
+    use std::io::ErrorKind;
+    let read = fs::File::open(path).and_then(|mut file| file.read(&mut [0u8; 1]));
+    match read {
+        Ok(0) => Some("the file is empty".into()),
+        Ok(_) => None,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            Some("the file has been moved, renamed or deleted".into())
+        }
+        // 32 and 33: another program has it open and shares it with nobody.
+        Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+            Some("another program is using the file".into())
+        }
+        Err(error) => Some(format!("the file cannot be read ({error})")),
+    }
+}
+
+/// Note a video that stopped being readable in `source-failures.log`, beside the settings.
+/// The page recovers by itself, so without this nothing would tell that it had to.
+#[tauri::command]
+async fn log_source_failure(file_path: String, detail: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        const FULL: u64 = 256 * 1024;
+        let log = settings_path(APP.get()?).ok()?.with_file_name("source-failures.log");
+        if fs::metadata(&log).is_ok_and(|meta| meta.len() > FULL) {
+            let _ = fs::rename(&log, log.with_extension("old.log"));
+        }
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let state = file_problem(Path::new(&file_path)).unwrap_or_else(|| "readable".into());
+        fs::create_dir_all(log.parent()?).ok()?;
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(&log).ok()?;
+        // One write for the whole line, so that two windows' lines cannot mix.
+        file.write_all(format!("{now}\t{detail}\t{state}\t{file_path}\n").as_bytes()).ok()
+    })
+    .await;
+}
+
 /// Reports whether the save target is the file currently open, so the frontend can let
 /// go of the media element before its file is replaced underneath it.
 #[tauri::command]
@@ -1970,13 +2018,18 @@ pub fn run() {
             frames::frames_toggle_on_top,
             get_folder_files,
             get_subtitles,
+            log_source_failure,
             mark_window_occupied,
             probe_frames,
+            recent::recent_add,
+            recent::recent_clear,
+            recent::recent_list,
             set_autoplay_switched,
             transcode_file,
             save_section,
             is_same_video_file,
             shared_style::shared_style_pick,
+            video_file_problem,
             view_log_frame,
             view_log_playback,
             view_log_video,
@@ -2019,6 +2072,14 @@ pub fn run() {
                 // filters out the WM_SIZE that carries SIZE_MINIMIZED, so Resized never
                 // fires for it, and WebView2 fires no `visibilitychange` either (both
                 // measured).
+            }
+            tauri::WindowEvent::Focused(true) if !frames::is_frame_label(window.label()) => {
+                // Once the player itself has been brought to the front, i.e. not from inside
+                // this event. `on_main_thread` runs inline here, hence the thread.
+                let label = window.label().to_string();
+                thread::spawn(move || {
+                    on_main_thread(move |app| frames::raise_with_player(app, &label))
+                });
             }
             tauri::WindowEvent::ScaleFactorChanged { new_inner_size, .. } => {
                 // WebView2 loses its render surface when moved to a monitor with a

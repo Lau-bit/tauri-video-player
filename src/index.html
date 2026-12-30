@@ -167,6 +167,7 @@
             <dt><kbd>E</kbd> · pop-out button</dt><dd>Open the frame on screen in its own floating window &mdash; each frame once, up to <span id="frames-max">16</span> at a time</dd>
             <dt><kbd>Shift</kbd>+<kbd>E</kbd> · counter button</dt><dd>Minimize all frames / bring them back</dd>
             <dt>&#x2715; beside the counter</dt><dd>Close all frames</dd>
+            <dt>Focus the player</dt><dd>Brings its frames to the front with it</dd>
             <dt>In a frame window</dt><dd>Wheel zooms, drag pans, <kbd>C</kbd> resets; drag its edge to move it; <kbd>Ctrl</kbd>+<kbd>C</kbd> copies; <kbd>M</kbd> minimizes; <kbd>Esc</kbd> or double-click closes; right-click for more</dd>
           </dl>
         </section>
@@ -206,6 +207,7 @@
           <h3>Files</h3>
           <dl>
             <dt>Drop a file · Open</dt><dd>Open a video in this window &mdash; Open starts in the newest <code>Recordings MM-YYYY</code> folder</dd>
+            <dt><kbd>R</kbd> · clock button</dt><dd>Recently opened videos</dd>
             <dt><kbd>?</kbd> <kbd>F1</kbd></dt><dd>These keys; the cog in the title bar opens the settings</dd>
           </dl>
         </section>
@@ -216,7 +218,22 @@
     <div id="empty-state">
       <div id="empty-icon">&#x25B6;</div>
       <p id="empty-text">Drop a video file or click Open</p>
-      <button id="btn-open-empty">Open File</button>
+      <div id="empty-buttons">
+        <button id="btn-open-empty">Open File</button>
+        <button id="btn-recent-empty">Open recent&hellip;</button>
+      </div>
+    </div>
+
+    <!-- Videos opened lately. No title of one is on screen, not even as a tooltip, until the
+         user opens this. -->
+    <div id="recent-panel" role="dialog" aria-label="Recently opened" hidden>
+      <div id="recent-head">
+        <span>Recently opened</span>
+        <button id="btn-recent-clear">Clear list</button>
+        <button id="btn-recent-close" aria-label="Close">&#x2715;</button>
+      </div>
+      <div id="recent-list"></div>
+      <p id="recent-none" hidden>Nothing here yet</p>
     </div>
 
   </div>
@@ -307,6 +324,12 @@
           <button id="btn-mute" title="Mute (M)">&#x1F50A;</button>
           <input type="range" id="volume-bar" min="0" max="100" value="100" step="1">
         </div>
+        <button id="btn-recent" title="Recently opened (R)" aria-label="Recently opened">
+          <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4.2 9.2A8.25 8.25 0 1 1 3.75 12"></path>
+            <path d="M3.6 5.1l.6 4.1 4.1-.6M12 7.6V12l3.1 1.9"></path>
+          </svg>
+        </button>
         <button id="btn-open" title="Open file" aria-label="Open file">
           <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M3.75 6.75h6.1l1.8 2.1h8.6v8.4a2 2 0 0 1-2 2H5.75a2 2 0 0 1-2-2V6.75Z"></path>

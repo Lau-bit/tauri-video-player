@@ -42,6 +42,9 @@ window.videoAPI = {
 
   getFolderFiles: filePath => invoke('get_folder_files', { filePath }),
   getFileUrl: filePath => convertFileSrc(filePath),
+  // Why the file cannot be read just now, in words, or null when it can.
+  videoFileProblem: filePath => invoke('video_file_problem', { filePath }).catch(() => null),
+  logSourceFailure: (filePath, detail) => invoke('log_source_failure', { filePath, detail }).catch(() => {}),
   getCodecInfo: filePath => invoke('get_codec_info', { filePath }),
 
   toggleFullscreen: () => invoke('window_toggle_fullscreen'),
@@ -61,6 +64,11 @@ window.videoAPI = {
       if (unlisten) unlisten();
     };
   },
+
+  // Videos opened lately: [{ path, openedMs }], newest first, only those that are there.
+  recentVideos: () => invoke('recent_list'),
+  addRecentVideo: filePath => invoke('recent_add', { filePath }).catch(() => {}),
+  clearRecentVideos: () => invoke('recent_clear'),
 
   getAutoplaySwitched: () => invoke('get_autoplay_switched'),
   setAutoplaySwitched: autoplaySwitched => invoke('set_autoplay_switched', { autoplaySwitched }),

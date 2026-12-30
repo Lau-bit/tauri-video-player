@@ -319,6 +319,7 @@
     motivation: { name: 'Motivation Daemons', category: 'ambient' },
     tasks: { name: 'Tasks', category: 'work' },
     logs: { name: 'Logs', category: 'work' },
+    notepad: { name: 'Minimalist Notepad', category: 'work' },
     annotator: { name: 'Screenshot Annotator', category: 'work' },
     apimaxxer: { name: 'Apimaxxer', category: 'work' },
     imageviewer: { name: 'Image Viewer', category: 'media' },
