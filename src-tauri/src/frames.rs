@@ -896,10 +896,11 @@ pub(crate) fn frames_on_top(app: AppHandle) -> bool {
 /// One choice for all frames, remembered — as in clipboard-manager-tauri.
 #[tauri::command]
 pub(crate) fn frames_toggle_on_top(app: AppHandle, window: WebviewWindow) -> Result<bool, String> {
-    let mut settings = load_settings(&app);
-    let on_top = !settings.frames_pinned.unwrap_or(false);
-    settings.frames_pinned = Some(on_top);
-    save_settings(&app, &settings)?;
+    let on_top = update_settings(&app, |settings| {
+        let on_top = !settings.frames_pinned.unwrap_or(false);
+        settings.frames_pinned = Some(on_top);
+        Ok(on_top)
+    })?;
     // tao activates a window whose flags change, so the one that was clicked goes last.
     for label in all_labels(&app, None) {
         if label != window.label() {

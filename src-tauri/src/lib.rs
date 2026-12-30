@@ -17,6 +17,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder};
 mod clipboard;
 mod frames;
 mod recent;
+mod settings_file;
 mod shared_style;
 mod view_log;
 #[cfg(test)]
@@ -235,22 +236,14 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn load_settings(app: &AppHandle) -> Settings {
-    settings_path(app)
-        .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|data| serde_json::from_str::<Settings>(&data).ok())
-        .unwrap_or_default()
+    settings_path(app).map(|path| settings_file::load(&path)).unwrap_or_default()
 }
 
-fn save_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
-    let path = settings_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create settings directory: {error}"))?;
-    }
-    let data = serde_json::to_string_pretty(settings)
-        .map_err(|error| format!("Failed to serialize settings: {error}"))?;
-    fs::write(path, data).map_err(|error| format!("Failed to save settings: {error}"))
+fn update_settings<R>(
+    app: &AppHandle,
+    change: impl FnOnce(&mut Settings) -> Result<R, String>,
+) -> Result<R, String> {
+    settings_file::update(&settings_path(app)?, change)
 }
 
 fn fourcc_name(code: &str) -> &str {
@@ -1169,10 +1162,10 @@ fn get_autoplay_switched(app: AppHandle) -> Option<bool> {
 
 #[tauri::command]
 fn set_autoplay_switched(app: AppHandle, autoplay_switched: bool) -> Result<bool, String> {
-    let mut settings = load_settings(&app);
-    settings.autoplay_switched = Some(autoplay_switched);
-    save_settings(&app, &settings)?;
-    Ok(autoplay_switched)
+    update_settings(&app, |settings| {
+        settings.autoplay_switched = Some(autoplay_switched);
+        Ok(autoplay_switched)
+    })
 }
 
 fn transcode_failed(error: String) -> TranscodeResult {
