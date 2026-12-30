@@ -10,8 +10,12 @@ const DIBV5_HEADER_LEN: usize = 124;
 
 /// The PNG under the registered `"PNG"` format, plus a `CF_DIBV5` for the apps that only
 /// take a bitmap (Windows synthesizes the older bitmap formats from that).
-pub(crate) fn copy_png(png: &[u8]) -> Result<(), String> {
-    clipboard::put(png, &dibv5_from_png(png)?)
+///
+/// `owner` is the handle of one of our windows, and must be a real one: opened with none, the
+/// clipboard is not locked against another program that also opens it with none (clipboard
+/// managers do, at every change), which then takes it over halfway through the copy.
+pub(crate) fn copy_png(owner: isize, png: &[u8]) -> Result<(), String> {
+    clipboard::put(owner, png, &dibv5_from_png(png)?)
 }
 
 /// `png` decoded into a packed `CF_DIBV5` — see `dibv5`.
@@ -114,7 +118,7 @@ mod clipboard {
     }
 
     const GMEM_MOVEABLE: u32 = 0x0002;
-    const CF_DIBV5: u32 = 17;
+    pub(super) const CF_DIBV5: u32 = 17;
 
     /// Closes the clipboard on every way out, `?` included — a clipboard left
     /// open is locked for every app on the desktop.
@@ -125,11 +129,11 @@ mod clipboard {
         }
     }
 
-    fn open() -> Result<Opened, String> {
+    fn open(owner: isize) -> Result<Opened, String> {
         // Clipboard managers open it for a moment on every change, so a refusal
         // or two is routine, not a failure.
         for _ in 0..20 {
-            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            if unsafe { OpenClipboard(owner as Handle) } != 0 {
                 return Ok(Opened);
             }
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -162,11 +166,11 @@ mod clipboard {
 
     /// Both formats are built BEFORE this opens the clipboard: holding it open
     /// through a decode stalls every other app that touches it.
-    pub fn put(png: &[u8], dib: &[u8]) -> Result<(), String> {
+    pub fn put(owner: isize, png: &[u8], dib: &[u8]) -> Result<(), String> {
         let name: Vec<u16> = "PNG".encode_utf16().chain([0]).collect();
         let png_format = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
 
-        let _opened = open()?;
+        let _opened = open(owner)?;
         if unsafe { EmptyClipboard() } == 0 {
             return Err("Could not take over the clipboard.".into());
         }
@@ -181,8 +185,69 @@ mod clipboard {
 
 #[cfg(not(target_os = "windows"))]
 mod clipboard {
-    pub fn put(_png: &[u8], _dib: &[u8]) -> Result<(), String> {
+    pub fn put(_owner: isize, _png: &[u8], _dib: &[u8]) -> Result<(), String> {
         Err("Copying images is only built for Windows.".into())
     }
 }
 
+#[cfg(all(test, windows))]
+mod tests {
+    use std::{
+        ptr::{null, null_mut},
+        sync::atomic::{AtomicBool, Ordering},
+        thread::sleep,
+        time::Duration,
+    };
+    use windows_sys::{
+        w,
+        Win32::{
+            System::{DataExchange as board, StationsAndDesktops as station},
+            UI::WindowsAndMessaging::CreateWindowExW,
+        },
+    };
+
+    /// On a window station of its own, which has its own clipboard: the user's is not
+    /// touched. A reader that opens it at every change stands in for a clipboard manager.
+    #[test]
+    fn every_copy_lands_beside_a_clipboard_manager() {
+        let owner = unsafe {
+            let own = station::CreateWindowStationW(null(), 0, 0x000F_037F, null());
+            assert!(!own.is_null() && station::SetProcessWindowStation(own) != 0);
+            let desktop = station::CreateDesktopW(w!("clipboard-test"), null(), null_mut(), 0, 0x1000_0000, null());
+            assert!(!desktop.is_null() && station::SetThreadDesktop(desktop) != 0);
+            CreateWindowExW(0, w!("STATIC"), null(), 0, 0, 0, 0, 0, null_mut(), null_mut(), null_mut(), null())
+        };
+        assert!(!owner.is_null());
+
+        let pixels: Vec<u8> = (0..640 * 480 * 4u32).map(|i| (i * 7 % 251) as u8).collect();
+        let png = crate::frames::encode_png(640, 480, &pixels).unwrap();
+        let done = AtomicBool::new(false);
+        let failed: Vec<String> = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut seen = 0;
+                while !done.load(Ordering::Relaxed) {
+                    let now = unsafe { board::GetClipboardSequenceNumber() };
+                    if now != seen {
+                        seen = now;
+                        unsafe {
+                            if board::OpenClipboard(null_mut()) != 0 {
+                                board::GetClipboardData(super::clipboard::CF_DIBV5);
+                                board::CloseClipboard();
+                            }
+                        }
+                    }
+                    sleep(Duration::from_millis(1));
+                }
+            });
+            let failed = (0..30)
+                .filter_map(|_| {
+                    sleep(Duration::from_millis(10));
+                    super::copy_png(owner as isize, &png).err()
+                })
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            failed
+        });
+        assert!(failed.is_empty(), "{} of 30 copies failed: {failed:?}", failed.len());
+    }
+}

@@ -852,6 +852,23 @@ pub(crate) fn frame_info(
     })
 }
 
+/// The handle of the window labelled `label`, for a background thread: only the main thread
+/// may look a window up (see `APP`), and it must not be the one waiting here.
+#[cfg(windows)]
+fn native_handle(label: String) -> Option<isize> {
+    let (answer, answered) = std::sync::mpsc::channel();
+    on_main_thread(move |app| {
+        let window = app.get_webview_window(&label);
+        let _ = answer.send(window.and_then(|window| Some(window.hwnd().ok()?.0 as isize)));
+    });
+    answered.recv().ok()?
+}
+
+#[cfg(not(windows))]
+fn native_handle(_label: String) -> Option<isize> {
+    Some(0)
+}
+
 /// Copy this frame, full size. The file is read by label, so a page can only copy its own.
 #[tauri::command]
 pub(crate) async fn frame_copy(label: String) -> Result<(), String> {
@@ -865,7 +882,7 @@ pub(crate) async fn frame_copy(label: String) -> Result<(), String> {
             .and_then(|book| book.entry(&label)?.path.clone())
             .ok_or("This frame is gone")?;
         let png = fs::read(path).map_err(|error| format!("Failed to read the frame: {error}"))?;
-        clipboard::copy_png(&png)
+        clipboard::copy_png(native_handle(label).ok_or("This frame is gone")?, &png)
     })
     .await
     .map_err(|error| format!("Copy did not finish: {error}"))?
