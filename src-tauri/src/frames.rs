@@ -836,6 +836,9 @@ pub(crate) struct FrameInfo {
     path: String,
     name: String,
     file_name: String,
+    /// The video it came from, and the player window it was popped out of.
+    source: String,
+    owner: String,
 }
 
 #[tauri::command]
@@ -849,6 +852,8 @@ pub(crate) fn frame_info(
         path: entry.path.as_ref()?.to_string_lossy().to_string(),
         name: entry.picture.name.clone(),
         file_name: entry.picture.file_name.clone(),
+        source: entry.picture.source.to_string_lossy().to_string(),
+        owner: entry.owner.clone(),
     })
 }
 

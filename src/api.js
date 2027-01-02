@@ -42,6 +42,9 @@ window.videoAPI = {
 
   getFolderFiles: filePath => invoke('get_folder_files', { filePath }),
   getFileUrl: filePath => convertFileSrc(filePath),
+  // The files Personal Media Viewer opened this window with (media_list.rs), and its NSFW view as it changes.
+  mediaList: file => invoke('media_list', { file }),
+  mediaLive: since => invoke('media_live', { since }),
   // Why the file cannot be read just now, in words, or null when it can.
   videoFileProblem: filePath => invoke('video_file_problem', { filePath }).catch(() => null),
   logSourceFailure: (filePath, detail) => invoke('log_source_failure', { filePath, detail }).catch(() => {}),
@@ -128,6 +131,9 @@ window.videoAPI = {
   closeAllFrames: () => invoke('frames_close_all'),
   // Asked by a frame window about itself (frame-view.js).
   frameInfo: () => invoke('frame_info'),
+  // Popped-out frames are covered together with the video they came from.
+  coverFrames: files => tauri.event.emit('frames-view', { owner: windowLabel, ...files }).catch(() => {}),
+  onFramesView: callback => tauri.event.listen('frames-view', event => callback(event.payload)),
   copyFrame: () => invoke('frame_copy', { label: windowLabel }),
   minimizeFrame: () => invoke('frame_minimize'),
   onFrameFlash: callback => listenHere('frame-flash', () => callback()),
@@ -137,7 +143,7 @@ window.videoAPI = {
   // Viewing log (src-tauri/src/view_log.rs). Never worth an error in the user's face.
   viewLogVideo: (path, how) => invoke('view_log_video', { path, how }).catch(() => {}),
   viewLogPlayback: playback => invoke('view_log_playback', { playback }).catch(() => {}),
-  viewLogFrame: () => invoke('view_log_frame').catch(() => {}),
+  viewLogFrame: (covered = false) => invoke('view_log_frame', { covered }).catch(() => {}),
   viewLogZoomed: () => invoke('view_log_zoomed').catch(() => {}),
 
   onMinimizeChange: callback => {

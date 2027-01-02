@@ -201,3 +201,7 @@ body.flash::after {
   position: absolute;
   left: 8px;
 }
+
+/* Its video is hidden or blurred in Personal Media Viewer now. */
+body.is-covered #image, body.is-covered #frame-name { visibility: hidden; }
+body.is-veiled #image { filter: blur(48px); }

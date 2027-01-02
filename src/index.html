@@ -42,6 +42,11 @@
     <!-- The video element — no native controls. crossorigin: files come from the asset
          protocol, another origin, and popping a frame out reads the pixels back. -->
     <video id="video" preload="metadata" crossorigin="anonymous"></video>
+    <!-- Over a video Personal Media Viewer hides or blurs right now; see media-list.js. -->
+    <div id="list-cover">
+      <p>Hidden with the view that is on now</p>
+      <button type="button" id="btn-list-reveal">Show this one</button>
+    </div>
 
     <!-- Why a frame did not pop out (over the video, so it shows with the UI hidden too) -->
     <div id="frame-toast" role="status" aria-live="polite"></div>
@@ -343,6 +348,7 @@
   </div>
 
   <script src="api.js"></script>
+  <script src="media-list.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

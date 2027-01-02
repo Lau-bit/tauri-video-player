@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder};
 
 mod clipboard;
 mod frames;
+mod media_list;
 mod recent;
 mod settings_file;
 mod shared_style;
@@ -1875,9 +1876,16 @@ fn view_log_playback(window: WebviewWindow, playback: view_log::Playback) {
     view_log::playback(window.label(), playback);
 }
 
-/// A frame window's still has loaded.
+/// A frame window's still has loaded. `covered`: it is hidden behind its cover, which is not viewing.
 #[tauri::command]
-fn view_log_frame(app: AppHandle, window: WebviewWindow) {
+fn view_log_frame(app: AppHandle, window: WebviewWindow, covered: bool) {
+    #[cfg(windows)]
+    if covered {
+        if let Ok(hwnd) = window.hwnd() {
+            view_log::show(window.label(), hwnd.0 as isize, None, "auto");
+        }
+        return;
+    }
     #[cfg(windows)]
     if let (Ok(hwnd), Some((path, seconds))) =
         (window.hwnd(), frames::source_of(&app, window.label()))
@@ -1885,7 +1893,7 @@ fn view_log_frame(app: AppHandle, window: WebviewWindow) {
         view_log::show_frame(window.label(), hwnd.0 as isize, path, seconds);
     }
     #[cfg(not(windows))]
-    let _ = (app, window);
+    let _ = (app, window, covered);
 }
 
 #[tauri::command]
@@ -1943,6 +1951,7 @@ pub fn run() {
     // than in `setup`: the single-instance plugin can already accept a handover while the
     // main window is still being created, which is before `setup` runs. Without the seed
     // the second half of a double launch opens a duplicate window of that very file.
+    media_list::offer(std::env::args().skip(1));
     if let Some(path) = initial_file_arg() {
         if let Ok(mut last) = state.last_external_open.lock() {
             *last = Some((path.to_string_lossy().to_string(), Instant::now()));
@@ -1957,6 +1966,7 @@ pub fn run() {
         // Queue only: `request_open` explains why a window cannot be built from here.
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             let cwd = PathBuf::from(cwd);
+            media_list::offer(argv.clone());
             let file = first_video_arg(argv.into_iter().skip(1), Some(&cwd))
                 .map(|path| path.to_string_lossy().to_string());
             request_open(app, file);
@@ -1992,6 +2002,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            media_list::media_list,
+            media_list::media_live,
             cancel_transcode,
             cleanup_temp,
             frontend_ready,

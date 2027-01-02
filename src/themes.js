@@ -326,6 +326,7 @@
     superviewer: { name: 'Super Image Viewer', category: 'media' },
     grokimagine: { name: 'Grok Imagine', category: 'media' },
     videoplayer: { name: 'Video Player', category: 'media' },
+    mediaviewer: { name: 'Personal Media Viewer', category: 'media' },
   };
 
   // Sets no tokens of its own: apply() looks up the colour this app's category has now.

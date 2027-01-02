@@ -6,6 +6,7 @@
 const state = {
   filePath: null,
   folderFiles: [],
+  mediaList: null,   // the files Personal Media Viewer opened this window with
   folderIndex: -1,
   loop: false,
   autoSwitch: false,
@@ -169,6 +170,75 @@ function indexInFolder(files, filePath) {
   return exact !== -1 ? exact : files.findIndex((candidate) => samePath(candidate, filePath));
 }
 
+// ==============================
+// A list from Personal Media Viewer (media-list.js)
+// ==============================
+// The window steps through the files that were on that app's page, in its order and under its names, and follows its
+// NSFW view: a video it hides is paused and covered here within half a second, and so are frames popped out of it.
+// The window stays open. A file opened from anywhere else ends the list.
+let listRevealed = null;   // a blurred video the user asked to see, this once
+const isCovered = () => document.body.classList.contains('is-covered') || document.body.classList.contains('is-veiled');
+
+// `lift`: whether a cover may also go. While the next video loads, the pixels are still the last one's.
+function syncListCover(lift = true) {
+  const shown = !state.mediaList ? 'show' : listRevealed === state.filePath ? 'show' : state.mediaList.shownAs(state.filePath);
+  for (const [name, on] of [['is-covered', shown === 'hide'], ['is-veiled', shown === 'blur']]) {
+    if (on || lift) document.body.classList.toggle(name, on);
+  }
+  if (isCovered()) video.pause();
+}
+
+function titleOf(filePath) {
+  if (document.body.classList.contains('is-covered')) return '';
+  return state.mediaList?.nameOf(filePath) || fileNameOf(filePath);
+}
+
+function showTitle() {
+  const name = titleOf(state.filePath);
+  filenameDisplay.textContent = name;
+  document.title = (name ? name + ' — ' : '') + 'Video Player';
+}
+
+function followMediaList() {
+  const list = state.mediaList;
+  if (!list || !state.filePath) return;
+  const before = isCovered();
+  if (list.shownAs(state.filePath) === 'hide') listRevealed = null;
+  syncListCover();
+  state.folderFiles = list.files(state.filePath);
+  state.folderIndex = navTargetIndex = indexInFolder(state.folderFiles, state.filePath);
+  showTitle();
+  if (before !== isCovered()) window.videoAPI.viewLogVideo(isCovered() ? null : state.filePath, 'auto');
+  coverFrames();
+}
+
+function coverFrames() {
+  const all = state.mediaList ? state.mediaList.all() : [];
+  const as = wanted => all.filter(path => state.mediaList.shownAs(path) === wanted);
+  window.videoAPI.coverFrames({ hidden: as('hide'), blurred: as('blur').filter(path => path !== listRevealed) });
+}
+
+function leaveMediaList() {
+  if (!state.mediaList) return;
+  state.mediaList.stop();
+  state.mediaList = null;
+  listRevealed = null;
+}
+
+async function openFromOutside(filePath) {
+  const handed = await window.videoAPI.mediaList(filePath).catch(() => null);
+  leaveMediaList();
+  if (handed?.items?.length) state.mediaList = mediaList.create(handed, { live: window.videoAPI.mediaLive, changed: followMediaList });
+  await loadFile(filePath, true);
+}
+
+document.getElementById('btn-list-reveal').addEventListener('click', () => {
+  listRevealed = state.filePath;
+  followMediaList();
+  playVideoWhenReady();
+});
+video.addEventListener('play', () => { if (isCovered()) video.pause(); });
+
 // `how` is for the viewing log: 'open' / 'next' / 'prev' = the user chose this video,
 // 'auto' = the player did (auto-switch, the reload after a save over the source).
 async function loadFile(filePath, forcePlay = false, fromNavigation = false, how = 'open') {
@@ -196,6 +266,9 @@ async function loadFile(filePath, forcePlay = false, fromNavigation = false, how
   const previousTemp = state.tempFile;
   state.tempFile = null;
   state.filePath = filePath;
+  if (state.mediaList && !state.mediaList.has(filePath)) leaveMediaList();
+  listRevealed = null;
+  syncListCover(false);
   state.transcodedFrom = null;
 
   // Crop rect is resolution/framing-specific — start every new video fresh.
@@ -237,9 +310,7 @@ async function loadFile(filePath, forcePlay = false, fromNavigation = false, how
   if (previousTemp) window.videoAPI.cleanupTemp(previousTemp);
 
   // Extract just the filename for display
-  const name = fileNameOf(filePath);
-  filenameDisplay.textContent = name;
-  document.title = name + ' — Video Player';
+  showTitle();
 
   document.body.classList.add('has-video');
 
@@ -249,7 +320,7 @@ async function loadFile(filePath, forcePlay = false, fromNavigation = false, how
 
   // Folder listing and subtitle lookup only feed the controls, so they run after
   // playback is under way rather than delaying it.
-  const files = await window.videoAPI.getFolderFiles(filePath);
+  const files = state.mediaList ? state.mediaList.files(filePath) : await window.videoAPI.getFolderFiles(filePath);
   if (superseded()) return;
   const queued = state.folderFiles[navTargetIndex];
   state.folderFiles = files;
@@ -1078,6 +1149,7 @@ function grabShownFrame() {
 }
 
 async function popOutFrame() {
+  if (isCovered()) return;
   if (!state.filePath || !video.videoWidth || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
     showFrameToast('No frame to pop out');
     return;
@@ -1178,7 +1250,7 @@ function leaveHiddenWindowState() {
   const interrupted = state.transcodeInterrupted;
   state.transcodeInterrupted = null;
   if (interrupted === loadSequence) {
-    filenameDisplay.textContent = fileNameOf(state.filePath);
+    filenameDisplay.textContent = titleOf(state.filePath);
     startTranscode();
   }
   if (!state.pausedForHiddenWindow) return;
@@ -2123,7 +2195,7 @@ video.addEventListener('loadeddata', () => {
   sourceWorked = true;
   if (!recovery.active) return;
   recovery.active = false;
-  filenameDisplay.textContent = fileNameOf(state.filePath);
+  filenameDisplay.textContent = titleOf(state.filePath);
   if (recovery.play) video.play().catch(() => {});
   updatePlayBtn();
   updateFineVisibility();
@@ -2210,7 +2282,9 @@ function logPlayback() {
 }
 video.addEventListener('loadeddata', () => {
   zoomLogged = false;
-  window.videoAPI.viewLogVideo(state.filePath, loadedHow);
+  syncListCover();
+  if (state.mediaList) showTitle();
+  window.videoAPI.viewLogVideo(isCovered() ? null : state.filePath, loadedHow);
   logPlayback();
 });
 for (const type of ['play', 'pause', 'ended', 'seeked', 'ratechange']) {
@@ -2384,7 +2458,7 @@ async function startTranscode() {
     state.tempFile = result.outputPath;
     const fileUrl = await window.videoAPI.getFileUrl(result.outputPath);
     const sequence = ++loadSequence;
-    filenameDisplay.textContent = fileNameOf(state.filePath);   // it said why it had to convert
+    filenameDisplay.textContent = titleOf(state.filePath);   // it said why it had to convert
     resetTimeModel();
     resetRecovery(true);
     updateTimelineDisplay();
@@ -3341,11 +3415,11 @@ window.videoAPI.onTauriDragDrop((payload) => {
 // `frontendReady` returns whatever was parked, or this process's own command-line file.
 (async () => {
   await window.videoAPI.onOpenFile((filePath) => {
-    if (filePath) loadFile(filePath, true);
+    if (filePath) openFromOutside(filePath);
   });
 
   const initial = await window.videoAPI.frontendReady().catch(() => null);
-  if (initial) loadFile(initial, true);
+  if (initial) openFromOutside(initial);
 })();
 
 setPlaybackRate(1);

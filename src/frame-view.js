@@ -10,12 +10,25 @@ const closeZone = document.getElementById('close-zone');
 const contextMenu = document.getElementById('context-menu');
 const menuOnTop = document.getElementById('menu-on-top');
 const toast = document.getElementById('toast');
+let source = '';    // the video it came from
+let owner = '';     // the player window it was popped out of
+
+// The player window follows Personal Media Viewer's NSFW view, and its frames with it: covered, never closed.
+api.onFramesView(view => {
+  if (view.owner !== owner) return;
+  const was = document.body.classList.contains('is-covered') || document.body.classList.contains('is-veiled');
+  document.body.classList.toggle('is-covered', view.hidden.includes(source));
+  document.body.classList.toggle('is-veiled', view.blurred.includes(source));
+  const now = document.body.classList.contains('is-covered') || document.body.classList.contains('is-veiled');
+  if (was !== now) api.viewLogFrame(now);
+});
 
 // --- Load -----------------------------------------------------------------
 async function init() {
   try {
     const info = await api.frameInfo();
     if (!info) throw new Error('no frame assigned');
+    ({ source, owner } = info);
     img.src = api.getFileUrl(info.path);
     img.alt = info.name;
     document.getElementById('frame-name').textContent = info.name;

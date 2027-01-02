@@ -1618,3 +1618,12 @@ body.wheel-zoom-free .wheel-zoom-ctrl {
   width: 14px;
   height: 14px;
 }
+
+/* A video Personal Media Viewer hides (is-covered) or blurs (is-veiled) right now; see media-list.js. */
+#list-cover { position: absolute; inset: 0; z-index: 3; display: none; place-items: center; color: var(--s-dim, #8f8f8f); font-size: 13px; }
+body.is-covered #list-cover, body.is-veiled #list-cover { display: grid; }
+body.is-covered #list-cover { background: #000; }
+body.is-covered #video { visibility: hidden; }
+body.is-veiled #video { filter: blur(48px); }
+body.is-covered #btn-list-reveal, body.is-veiled #list-cover p { display: none; }
+#btn-list-reveal { padding: 7px 16px; border: 0; border-radius: 6px; background: rgba(0, 0, 0, 0.6); color: #fff; font: inherit; cursor: pointer; }
